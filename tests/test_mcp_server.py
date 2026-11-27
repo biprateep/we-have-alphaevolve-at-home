@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import json
+import os
 import pathlib
 import shutil
 import textwrap
@@ -133,6 +134,44 @@ def test_ping_and_list_backends(monkeypatch: pytest.MonkeyPatch) -> None:
     assert pong["server"] == "local-alphaevolve"
     assert pong["recommended_backend"] == "agy"
     assert isinstance(pong["mcp_installed"], bool)
+    assert pong["nested_isolation"] is True
+    assert pong["detected_outer_harness"] in (None, "agy", "claude", "codex")
+
+
+def test_ping_outer_harness_and_minimal_effort(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies outer harness env detection and ``minimal`` effort support."""
+    for env_key in list(os.environ):
+        if env_key == "CLAUDECODE" or env_key.startswith(
+            ("CLAUDE_CODE_", "ANTIGRAVITY_", "AGY_", "CODEX_")
+        ):
+            monkeypatch.delenv(env_key, raising=False)
+    assert mcp_server.ping()["detected_outer_harness"] is None
+
+    monkeypatch.setenv("CLAUDECODE", "1")
+    assert mcp_server.ping()["detected_outer_harness"] == "claude"
+
+    monkeypatch.delenv("CLAUDECODE")
+    monkeypatch.setenv("ANTIGRAVITY_AGENT", "1")
+    assert mcp_server.ping()["detected_outer_harness"] == "agy"
+
+    monkeypatch.delenv("ANTIGRAVITY_AGENT")
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-1")
+    assert mcp_server.ping()["detected_outer_harness"] == "codex"
+
+    task_dir = tmp_path / "minimal_effort_task"
+    scaffolded = mcp_server.scaffold_task(
+        task_dir=str(task_dir),
+        name="minimal_effort_task",
+        problem_description="Test minimal effort acceptance.",
+        seed_code=_SEED_CODE,
+        evaluator_code=_EVALUATOR_CODE,
+        backend="codex",
+        effort="minimal",
+    )
+    assert scaffolded["ok"] is True
 
 
 def test_scaffold_and_validate_task_success(tmp_path: pathlib.Path) -> None:

@@ -1,0 +1,69 @@
+name: triton_fused_rmsnorm_swiglu
+problem_description: |
+  Write a fast CUDA/Triton implementation of
+  `fused_rmsnorm_residual_swiglu(x, residual, weight, gate_proj, up_proj, eps)`
+  in BF16 targeting NVIDIA DGX Spark GB10 (`sm_121`, 273 GB/s unified memory).
+  Given BF16 CUDA tensors `x` and `residual` of shape `(tokens, hidden_dim)`,
+  RMSNorm scale `weight` of shape `(hidden_dim,)`, and MLP projection weights
+  `gate_proj`, `up_proj` of shape `(intermediate_dim, hidden_dim)`:
+    1. `hidden = x + residual`
+    2. `normed = rmsnorm_fp32(hidden, weight, eps).to(bfloat16)`
+    3. `output = silu(normed @ gate_proj.T) * (normed @ up_proj.T)`
+  Maintain strict BF16 numerical accuracy vs FP32 reference
+  (`max_abs_err <= 1.5e-2`) across all 4 benchmark LLM shapes while maximizing
+  geometric mean `speedup_vs_eager` and `effective_bw_gbps`.
+  Minimize DRAM round-trips by fusing residual-add + RMSNorm in Triton,
+  combining gate/up projections, and fusing the SiLU*up epilogue.
+
+seed_program_path: seed_program.py
+
+llm:
+  backend: agy
+  timeout_seconds: 180
+  use_json_schema: false
+  mock_responses:
+    - |
+      Combine `gate_proj` and `up_proj` into a single fused linear projection
+      to reduce kernel launch overhead and read `normed` once instead of twice.
+
+      ```diff
+      <<<<<<< SEARCH
+          gate = nn_functional.linear(normed, gate_proj)
+          up = nn_functional.linear(normed, up_proj)
+          return nn_functional.silu(gate) * up
+      =======
+          combined_weight = torch_mod.cat((gate_proj, up_proj), dim=0)
+          gate_and_up = nn_functional.linear(normed, combined_weight)
+          gate, up = gate_and_up.chunk(2, dim=-1)
+          return nn_functional.silu(gate) * up
+      >>>>>>> REPLACE
+      ```
+
+archive:
+  num_islands: 3
+  island_capacity: 24
+  num_elites: 3
+  num_inspirations: 2
+  elite_sample_prob: 0.5
+  softmax_temperature: 0.15
+  migration_interval: 10
+  feature_bins:
+    effective_bw_gbps: [0.0, 280.0, 7]
+    neg_log10_err: [1.5, 4.5, 6]
+
+evaluator:
+  evaluator_path: evaluator.py
+  mode: function
+  # Point python_bin to a CUDA-enabled Python interpreter with torch and triton,
+  # e.g.:
+  # python_bin: /path/to/gpu-venv/bin/python
+  python_bin: null
+  timeout_seconds: 60.0
+  worker_envs:
+    - CUDA_VISIBLE_DEVICES: "0"
+
+evolution:
+  max_iterations: 20
+  max_workers: 1
+  seed: 42
+  evolve_entire_file: false

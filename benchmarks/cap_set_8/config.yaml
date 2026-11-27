@@ -1,0 +1,100 @@
+name: cap_set_8
+problem_description: |
+  Discover a vectorized priority function `priority(vectors)` for greedy Cap Set
+  construction in F_3^8 (all 3^8 = 6561 vectors over {0, 1, 2}^8).
+  A cap set contains no three distinct vectors u, v, w with u + v + w == 0 (mod 3).
+  The evaluator sorts all 6561 vectors by descending `priority(vectors)` and
+  greedily selects line-free vectors in pure NumPy.
+  Maximize the resulting cap set size (seed baseline = 256, product quadric = 400,
+  prior SOTA = 496, FunSearch SOTA = 512).
+
+seed_program_path: seed_program.py
+
+llm:
+  backend: agy
+  timeout_seconds: 120
+  use_json_schema: false
+  mock_responses:
+    - |
+      Exploit algebraic structure by combining a 9-cap paraboloid on the last
+      3 coordinates with a lifted elliptic quadric cap on the first 5 coordinates.
+
+      ```diff
+      <<<<<<< SEARCH
+          zero_counts = (vectors == 0).sum(axis=1)
+          return zero_counts.astype(np.float64)
+      =======
+          paraboloid = (
+              vectors[:, 7] == (vectors[:, 5] ** 2 + vectors[:, 6] ** 2) % 3
+          )
+          quadric = (
+              vectors[:, 0] ** 2
+              + vectors[:, 1] ** 2
+              + vectors[:, 2] ** 2
+              + 2 * vectors[:, 3] ** 2
+          ) % 3
+          in_cap4 = (quadric == 0) & vectors[:, :4].any(axis=1)
+          scores = (
+              4.0 * (paraboloid & in_cap4 & (vectors[:, 4] < 2))
+              + 2.0 * (paraboloid & (vectors[:, 4] == 2) & (~in_cap4))
+              + 0.1 * (vectors == 0).sum(axis=1)
+          )
+          return scores.astype(np.float64)
+      >>>>>>> REPLACE
+      ```
+    - |
+      Switch to the symmetric product of two 20-point elliptic quadric caps
+      Q-(3, 3) x Q-(3, 3) in F_3^4 x F_3^4 to reach a 400-element cap set.
+
+      ```diff
+      <<<<<<< SEARCH
+          paraboloid = (
+              vectors[:, 7] == (vectors[:, 5] ** 2 + vectors[:, 6] ** 2) % 3
+          )
+          quadric = (
+              vectors[:, 0] ** 2
+              + vectors[:, 1] ** 2
+              + vectors[:, 2] ** 2
+              + 2 * vectors[:, 3] ** 2
+          ) % 3
+          in_cap4 = (quadric == 0) & vectors[:, :4].any(axis=1)
+          scores = (
+              4.0 * (paraboloid & in_cap4 & (vectors[:, 4] < 2))
+              + 2.0 * (paraboloid & (vectors[:, 4] == 2) & (~in_cap4))
+              + 0.1 * (vectors == 0).sum(axis=1)
+          )
+          return scores.astype(np.float64)
+      =======
+          h1 = vectors[:, :4]
+          h2 = vectors[:, 4:]
+          q1 = (h1[:, 0] ** 2 + h1[:, 1] ** 2 + h1[:, 2] ** 2 + 2 * h1[:, 3] ** 2) % 3
+          q2 = (h2[:, 0] ** 2 + h2[:, 1] ** 2 + h2[:, 2] ** 2 + 2 * h2[:, 3] ** 2) % 3
+          in_q1 = (q1 == 0) & h1.any(axis=1)
+          in_q2 = (q2 == 0) & h2.any(axis=1)
+          scores = 2.0 * (in_q1 & in_q2) + 0.5 * (in_q1 | in_q2)
+          return scores.astype(np.float64)
+      >>>>>>> REPLACE
+      ```
+
+archive:
+  num_islands: 1
+  island_capacity: 24
+  num_elites: 3
+  num_inspirations: 2
+  elite_sample_prob: 0.7
+  softmax_temperature: 0.15
+  migration_interval: 10
+  feature_bins:
+    mean_hamming_weight: [2.0, 7.5, 5]
+    zero_coord_std: [0.0, 0.25, 5]
+
+evaluator:
+  evaluator_path: evaluator.py
+  mode: function
+  timeout_seconds: 15.0
+
+evolution:
+  max_iterations: 20
+  max_workers: 1
+  seed: 42
+  evolve_entire_file: false

@@ -1,0 +1,173 @@
+name: multimodal_optimization_10d
+problem_description: |
+  Discover a high-performing derivative-free black-box optimization algorithm
+  `optimize(objective, bounds, budget, seed)` in pure NumPy for 10D continuous
+  minimization under a strict budget of 1,000 function evaluations per problem.
+  The evaluator tests shifted 10D Rastrigin, Ackley, Rosenbrock, and Griewank
+  functions (global minimum 0 at an unknown shifted optimum inside the box).
+  Never exceed `budget` calls to `objective`, keep every evaluated point within
+  `bounds = (lower, upper)`, and return `(best_point, best_value)`.
+  Maximize the mean log-scaled score `-log10(best_value + 1e-6)` across all
+  four benchmark families while keeping evaluation runtime well under 0.25s.
+
+seed_program_path: seed_program.py
+
+llm:
+  backend: agy
+  timeout_seconds: 120
+  use_json_schema: false
+  mock_responses:
+    - |
+      Replace uniform random search with a two-phase adaptive Gaussian local
+      search that explores broadly first and then shrinks its perturbation
+      radius around the incumbent best point.
+
+      ```diff
+      <<<<<<< SEARCH
+          for _ in range(budget - 1):
+              candidate = rng.uniform(lower, upper)
+              value = float(objective(candidate))
+              if value < best_value:
+                  best_value = value
+                  best_point = candidate.copy()
+      =======
+          span = upper - lower
+          explore_steps = max(1, (budget - 1) // 5)
+          for _ in range(explore_steps):
+              candidate = rng.uniform(lower, upper)
+              value = float(objective(candidate))
+              if value < best_value:
+                  best_value = value
+                  best_point = candidate.copy()
+
+          sigma = 0.25 * span
+          for _ in range(budget - 1 - explore_steps):
+              candidate = np.clip(
+                  best_point + rng.normal(0.0, sigma),
+                  lower,
+                  upper,
+              )
+              value = float(objective(candidate))
+              if value < best_value:
+                  best_value = value
+                  best_point = candidate.copy()
+                  sigma = np.minimum(0.5 * span, sigma * 1.05)
+              else:
+                  sigma = np.maximum(1e-5 * span, sigma * 0.993)
+      >>>>>>> REPLACE
+      ```
+    - |
+      Use Differential Evolution (DE/current-to-best/1/bin) with a compact
+      population followed by adaptive coordinate-wise and Gaussian polishing.
+
+      ```python
+      def optimize(
+          objective: Callable[[npt.NDArray[np.float64]], float],
+          bounds: tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]],
+          budget: int,
+          seed: int,
+      ) -> tuple[npt.NDArray[np.float64], float]:
+          """Minimizes a 10D black-box objective via DE and local polish.
+
+          Args:
+            objective: Callable mapping a 1D float64 vector to a scalar value.
+            bounds: Tuple ``(lower, upper)`` of box constraint arrays.
+            budget: Maximum number of objective evaluations.
+            seed: Deterministic integer random seed.
+
+          Returns:
+            Tuple ``(best_point, best_value)`` found within ``budget``.
+          """
+          lower, upper = bounds
+          span = upper - lower
+          dim = lower.size
+          rng = np.random.default_rng(seed)
+
+          pop_size = min(20, max(6, budget // 25))
+          population = np.empty((pop_size, dim), dtype=np.float64)
+          fitness = np.empty(pop_size, dtype=np.float64)
+          evals = 0
+
+          for idx in range(pop_size):
+              point = lower + span * (
+                  (idx + rng.random(dim)) / float(pop_size)
+              )
+              population[idx] = np.clip(point, lower, upper)
+              fitness[idx] = float(objective(population[idx]))
+              evals += 1
+
+          best_idx = int(np.argmin(fitness))
+          de_limit = int(budget * 0.72)
+
+          while evals < de_limit:
+              for idx in range(pop_size):
+                  if evals >= de_limit:
+                      break
+                  r1, r2 = rng.choice(pop_size, size=2, replace=False)
+                  scale = float(rng.uniform(0.4, 0.85))
+                  mutant = (
+                      population[idx]
+                      + scale * (population[best_idx] - population[idx])
+                      + scale * (population[r1] - population[r2])
+                  )
+                  mask = rng.random(dim) < 0.8
+                  mask[int(rng.integers(0, dim))] = True
+                  trial = np.where(mask, mutant, population[idx])
+                  trial = np.clip(trial, lower, upper)
+                  val = float(objective(trial))
+                  evals += 1
+                  if val <= fitness[idx]:
+                      population[idx] = trial
+                      fitness[idx] = val
+                      if val < fitness[best_idx]:
+                          best_idx = idx
+
+          best_point = population[best_idx].copy()
+          best_value = float(fitness[best_idx])
+          step = 0.04 * span
+          coord = 0
+          while evals < budget:
+              direction = np.zeros(dim, dtype=np.float64)
+              direction[coord] = step[coord]
+              improved = False
+              for sign in (1.0, -1.0):
+                  if evals >= budget:
+                      break
+                  cand = np.clip(best_point + sign * direction, lower, upper)
+                  val = float(objective(cand))
+                  evals += 1
+                  if val < best_value:
+                      best_value = val
+                      best_point = cand
+                      step[coord] = min(0.25 * span[coord], step[coord] * 1.3)
+                      improved = True
+                      break
+              if not improved:
+                  step[coord] = max(1e-6 * span[coord], step[coord] * 0.55)
+              coord = (coord + 1) % dim
+
+          return best_point, best_value
+      ```
+
+archive:
+  num_islands: 3
+  island_capacity: 24
+  num_elites: 3
+  num_inspirations: 2
+  elite_sample_prob: 0.5
+  softmax_temperature: 0.25
+  migration_interval: 10
+  feature_bins:
+    budget_utilization: [0.0, 1.0, 5]
+    exploration_spread: [0.0, 0.4, 5]
+
+evaluator:
+  evaluator_path: evaluator.py
+  mode: function
+  timeout_seconds: 15.0
+
+evolution:
+  max_iterations: 20
+  max_workers: 1
+  seed: 42
+  evolve_entire_file: false

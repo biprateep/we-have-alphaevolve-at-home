@@ -196,6 +196,10 @@ class LLMBackendConfig:
       retry_base_delay_seconds: Initial exponential backoff delay in seconds.
       retry_max_delay_seconds: Upper bound on retry backoff delay in seconds.
       mock_responses: Deterministic response list used by the mock backend.
+      system_prompt: Optional custom system prompt overriding the default
+        pure-mutator system instructions for supported backends.
+      isolate_harness: Whether CLI backends strip parent-agent nesting env
+        vars and disable tools, MCP servers, and project instructions.
     """
 
     backend: str = "agy"
@@ -214,6 +218,8 @@ class LLMBackendConfig:
     retry_base_delay_seconds: float = 2.0
     retry_max_delay_seconds: float = 30.0
     mock_responses: list[str] = dataclasses.field(default_factory=list)
+    system_prompt: str | None = None
+    isolate_harness: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this backend configuration to a JSON-safe dictionary.
@@ -242,6 +248,8 @@ class LLMBackendConfig:
             "retry_base_delay_seconds": float(self.retry_base_delay_seconds),
             "retry_max_delay_seconds": float(self.retry_max_delay_seconds),
             "mock_responses": list(self.mock_responses),
+            "system_prompt": self.system_prompt,
+            "isolate_harness": bool(self.isolate_harness),
         }
 
     @classmethod
@@ -290,6 +298,8 @@ class LLMBackendConfig:
             mock_responses=_parse_str_list(
                 data.get("mock_responses"), "mock_responses"
             ),
+            system_prompt=_optional_str(data.get("system_prompt")),
+            isolate_harness=bool(data.get("isolate_harness", True)),
         )
 
 

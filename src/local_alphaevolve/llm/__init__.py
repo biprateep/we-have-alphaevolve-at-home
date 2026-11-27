@@ -13,11 +13,13 @@ from local_alphaevolve.llm import mock_engine
 from local_alphaevolve.llm import openai_engine
 
 MUTATION_JSON_SCHEMA = base.MUTATION_JSON_SCHEMA
+PURE_MUTATOR_SYSTEM_PROMPT = base.PURE_MUTATOR_SYSTEM_PROMPT
 LLMEngine = base.LLMEngine
 BaseCLIEngine = cli_engines.BaseCLIEngine
 AgyCLIEngine = cli_engines.AgyCLIEngine
 ClaudeCLIEngine = cli_engines.ClaudeCLIEngine
 CodexCLIEngine = cli_engines.CodexCLIEngine
+build_sanitized_env = cli_engines.build_sanitized_env
 extract_cli_response_text = cli_engines.extract_cli_response_text
 OpenAICompatibleEngine = openai_engine.OpenAICompatibleEngine
 MockLLMEngine = mock_engine.MockLLMEngine
@@ -33,6 +35,8 @@ __all__ = [
     "MUTATION_JSON_SCHEMA",
     "MockLLMEngine",
     "OpenAICompatibleEngine",
+    "PURE_MUTATOR_SYSTEM_PROMPT",
+    "build_sanitized_env",
     "create_engine",
     "create_single_engine",
     "extract_cli_response_text",

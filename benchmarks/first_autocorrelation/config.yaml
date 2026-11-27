@@ -1,0 +1,90 @@
+name: first_autocorrelation
+problem_description: |
+  Discover a non-negative step function f of length n >= 500 on [-0.25, 0.25]
+  that minimizes the First Autocorrelation Inequality upper bound C1:
+    score = -2 * n * max(np.convolve(f, f)) / (np.sum(f) ** 2).
+  Edit `construct_step_function()` inside the evolve block using pure NumPy
+  (you may call the helper `sequence_score(seq)` directly).
+  Reference targets: constant seed = -2.000, prior SOTA = -1.50973,
+  AlphaEvolve = -1.5053.
+
+seed_program_path: seed_program.py
+
+llm:
+  backend: agy
+  timeout_seconds: 120
+  use_json_schema: false
+  mock_responses:
+    - |
+      Replace the constant profile with an inverse-square-root skewed profile
+      whose continuous autoconvolution is nearly flat across the support.
+
+      ```diff
+      <<<<<<< SEARCH
+          num_steps = 600
+          sequence = np.ones(num_steps, dtype=np.float64)
+          return sequence
+      =======
+          num_steps = 600
+          grid = (np.arange(num_steps, dtype=np.float64) + 0.5) / num_steps
+          sequence = np.clip((grid + 0.006) ** -0.5, 0.0, 10.0)
+          return sequence
+      >>>>>>> REPLACE
+      ```
+    - |
+      Refine the skewed power-law profile with fast pure-NumPy projected
+      gradient steps on a softmax-smoothed maximum autoconvolution objective.
+
+      ```diff
+      <<<<<<< SEARCH
+          num_steps = 600
+          grid = (np.arange(num_steps, dtype=np.float64) + 0.5) / num_steps
+          sequence = np.clip((grid + 0.006) ** -0.5, 0.0, 10.0)
+          return sequence
+      =======
+          num_steps = 600
+          grid = (np.arange(num_steps, dtype=np.float64) + 0.5) / num_steps
+          sequence = np.clip((grid + 0.006) ** -0.5, 0.0, 10.0)
+          best_seq = sequence.copy()
+          best_score = sequence_score(best_seq)
+          for step in range(120):
+              sequence = sequence / (float(np.sum(sequence)) / num_steps)
+              conv = np.convolve(sequence, sequence)
+              peak = float(np.max(conv))
+              beta = 30.0 + 1.5 * step
+              weights = np.exp(beta * (conv - peak))
+              weights /= float(np.sum(weights))
+              grad_max = 2.0 * np.correlate(weights, sequence, mode="valid")
+              grad = grad_max - 2.0 * peak / float(np.sum(sequence))
+              lr = 0.35 / (1.0 + 0.02 * step)
+              sequence = np.clip(sequence - lr * grad, 0.0, 10.0)
+              candidate_score = sequence_score(sequence)
+              if candidate_score > best_score:
+                  best_score = candidate_score
+                  best_seq = sequence.copy()
+          return best_seq
+      >>>>>>> REPLACE
+      ```
+
+archive:
+  num_islands: 1
+  island_capacity: 24
+  num_elites: 3
+  num_inspirations: 2
+  elite_sample_prob: 0.7
+  softmax_temperature: 0.1
+  migration_interval: 10
+  feature_bins:
+    support_fraction: [0.0, 1.0, 5]
+    asymmetry: [0.0, 1.45, 5]
+
+evaluator:
+  evaluator_path: evaluator.py
+  mode: function
+  timeout_seconds: 15.0
+
+evolution:
+  max_iterations: 20
+  max_workers: 1
+  seed: 42
+  evolve_entire_file: false

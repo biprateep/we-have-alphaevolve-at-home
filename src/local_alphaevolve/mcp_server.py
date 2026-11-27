@@ -31,6 +31,7 @@ from collections.abc import Callable, Mapping, Sequence
 import importlib
 import json
 import math
+import os
 import pathlib
 import shutil
 import sys
@@ -51,7 +52,7 @@ from local_alphaevolve import storage
 
 _CLI_BACKENDS = ("agy", "claude", "codex")
 _ALL_BACKENDS = ("agy", "claude", "codex", "openai", "mock")
-_VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+_VALID_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
 _DIAGNOSTICS_EXCERPT_CHARS = 400
 
 
@@ -566,12 +567,29 @@ def list_backends() -> dict[str, Any]:
     )
 
 
+def _detect_outer_harness() -> str | None:
+    """Infers the outer coding-agent harness from environment variable keys."""
+    for key in os.environ:
+        if key == "CLAUDECODE" or key.startswith("CLAUDE_CODE_"):
+            return "claude"
+    for key in os.environ:
+        if key.startswith(("ANTIGRAVITY_", "AGY_")):
+            return "agy"
+    for key in os.environ:
+        if key in ("CODEX_THREAD_ID", "CODEX_CI") or key.startswith(
+            "CODEX_SANDBOX"
+        ):
+            return "codex"
+    return None
+
+
 def ping() -> dict[str, Any]:
     """Performs a liveness and environment check for local-alphaevolve.
 
     Returns:
       Dictionary with server metadata, Python version, ``mcp`` SDK
-      availability, and detected CLI backends.
+      availability, outer harness detection, nested isolation status, and
+      detected CLI backends.
     """
     backend_info = list_backends()
     return _sanitize_payload(
@@ -581,6 +599,8 @@ def ping() -> dict[str, Any]:
             "version": local_alphaevolve.__version__,
             "python": sys.version.split()[0],
             "mcp_installed": _mcp_package_available(),
+            "detected_outer_harness": _detect_outer_harness(),
+            "nested_isolation": True,
             "backends": backend_info["backends"],
             "available_cli_backends": backend_info["available_cli_backends"],
             "recommended_backend": backend_info["recommended_backend"],

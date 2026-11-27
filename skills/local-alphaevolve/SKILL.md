@@ -278,6 +278,49 @@ ln -s /path/to/local-alphaevolve/skills/local-alphaevolve ~/.codex/skills/local-
 
 ---
 
+## Two-Level Decoupling & Pure-API CLI Isolation
+
+`local-alphaevolve` cleanly separates **Agent #1 (outer orchestrator)** from
+**Agent #2 (background code mutator)**:
+
+- **Any-on-any (including same-on-same):** You can drive `local-alphaevolve`
+  from Antigravity, Claude Code, or Codex (via MCP or CLI) while *any* backend
+  (`agy`, `claude`, `codex`, local `openai`, or a mixed ensemble) — including
+  `agy -> agy`, `claude -> claude`, or `codex -> codex` — performs background
+  mutations.
+- **Pure-API isolation (`isolate_harness: true`, default):** Every background
+  CLI call is stripped down to behave like a stateless LLM API call:
+  - **Nested-session env sanitization:** Strips parent-harness nesting and
+    session env vars (`CLAUDECODE`, `CLAUDE_CODE_*`, `ANTIGRAVITY_*` while
+    preserving auth/app-data paths, `CODEX_THREAD_ID`, `CODEX_SANDBOX*`,
+    `CODEX_CI`) so nested invocations never fail or pollute parent sessions.
+  - **Read-only empty `cwd` + ephemeral config:** Runs inside a fresh empty
+    `0o555` directory so project files cannot be read or modified, with
+    ephemeral `CODEX_HOME` (symlinking auth only) and `--strict-mcp-config` /
+    `--setting-sources ""` / `--disable-slash-commands` / `--sandbox` to block
+    recursive MCP loading, tools, hooks, and `CLAUDE.md`/`AGENTS.md`
+    inheritance.
+  - **Minimal pure-mutator system prompt:** Replaces the default coding-agent
+    system prompt (where supported by the CLI) with a concise AlphaEvolve-style
+    code-diff mutator instruction.
+
+---
+
+## Recommended Model & Effort Ensembles
+
+Match your backend mix and reasoning effort (`minimal`, `low`, `medium`,
+`high`, `xhigh`, `max`) to your iteration budget (modeled on DeepMind
+AlphaEvolve's fast/strong/frontier weighting):
+
+| Budget | Recommended Mix | Strategy |
+|---|---|---|
+| **5–30 iterations** (subscription micro-burst) | 50% strong (`effort: high`) + 50% frontier (`effort: high`/`xhigh`) | `weighted` — diagnostic intelligence per call dominates raw sample count |
+| **50–150 iterations** (medium search) | 60% fast (`low`/`medium`) + 25% strong (`high`) + 15% frontier (`high`/`xhigh`) | `weighted` (or `ucb1` for ≥ 80 iterations) |
+| **150–300+ iterations** (AlphaEvolve regime) | 70% fast (`low`) + 20% strong (`medium`/`high`) + 10% frontier (`high`/`xhigh`) | `ucb1` bandit across ensemble members |
+| **Hybrid local GPU + frontier** | 70% local `openai` (vLLM/Ollama on local GPU) + 20% CLI strong + 10% CLI frontier | `ucb1` — high throughput with frontier breakthroughs |
+
+---
+
 ## GPU & Local Endpoint Configuration
 
 In `config.yaml`, `local-alphaevolve` supports arbitrary scientific Python

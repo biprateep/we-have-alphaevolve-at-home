@@ -42,7 +42,53 @@ def _missing_binary_run(command, **kwargs):
     raise FileNotFoundError("no such binary")
 
 
-def test_agy_cli_build_command_all_flags():
+def test_strict_mutation_json_schema():
+    schema = llm_base.MUTATION_JSON_SCHEMA
+    assert schema["additionalProperties"] is False
+    assert schema["required"] == ["rationale", "diff", "replacement_block"]
+    assert llm_base.PURE_MUTATOR_SYSTEM_PROMPT.strip()
+
+
+def test_build_sanitized_env_strips_nested_agent_vars():
+    dirty_env = {
+        "PATH": "/usr/bin",
+        "HOME": "/tmp/fakehome",
+        "OPENAI_API_KEY": "keep-me",
+        "ANTIGRAVITY_APP_DATA_DIR": "/tmp/agy_data",
+        "ANTIGRAVITY_CLI_ALIAS": "agy",
+        "ANTIGRAVITY_EDITOR_APP_ROOT": "/opt/agy",
+        "AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP": "1",
+        "CLAUDECODE": "1",
+        "CLAUDE_CODE_SESSION_ID": "abc",
+        "CLAUDE_CODE_ENTRYPOINT": "cli",
+        "CODEX_THREAD_ID": "t-123",
+        "CODEX_SANDBOX": "seatbelt",
+        "CODEX_CI": "1",
+    }
+    clean = cli_engines.build_sanitized_env(
+        extra_env={"CODEX_HOME": "/tmp/ephemeral_codex"},
+        base_env=dirty_env,
+    )
+    assert clean["PATH"] == "/usr/bin"
+    assert clean["HOME"] == "/tmp/fakehome"
+    assert clean["OPENAI_API_KEY"] == "keep-me"
+    assert clean["ANTIGRAVITY_APP_DATA_DIR"] == "/tmp/agy_data"
+    assert clean["CODEX_HOME"] == "/tmp/ephemeral_codex"
+    for stripped_key in (
+        "ANTIGRAVITY_CLI_ALIAS",
+        "ANTIGRAVITY_EDITOR_APP_ROOT",
+        "AGY_REQUIRE_AUTHENTICATED_UI_BOOTSTRAP",
+        "CLAUDECODE",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_ENTRYPOINT",
+        "CODEX_THREAD_ID",
+        "CODEX_SANDBOX",
+        "CODEX_CI",
+    ):
+        assert stripped_key not in clean
+
+
+def test_agy_cli_build_command_all_flags(tmp_path):
     cfg = config.LLMBackendConfig(
         backend="agy",
         executable="/usr/local/bin/agy",
@@ -53,50 +99,62 @@ def test_agy_cli_build_command_all_flags():
         extra_args=["--temperature", "0.2"],
     )
     engine = cli_engines.AgyCLIEngine(cfg)
-    cmd = engine.build_command("Mutate this code.", use_json_schema=True)
+    cmd = engine.build_command(
+        "Mutate this code.",
+        use_json_schema=True,
+        helper_dir=tmp_path,
+    )
 
-    assert cmd[:6] == [
+    assert cmd[:7] == [
         "/usr/local/bin/agy",
         "-p",
         "Mutate this code.",
         "--output-format",
         "json",
         "--disable-slash-commands",
+        "--sandbox",
     ]
-    assert "--model" in cmd
+    assert "--settings" not in cmd
     assert cmd[cmd.index("--model") + 1] == "gemini-3-pro"
-    assert "--effort" in cmd
     assert cmd[cmd.index("--effort") + 1] == "high"
-    assert "--print-timeout" in cmd
     assert cmd[cmd.index("--print-timeout") + 1] == "90s"
-    assert "--json-schema" in cmd
+    assert cmd[cmd.index("--log-file") + 1] == str(tmp_path / "agy.log")
     schema_arg = json.loads(cmd[cmd.index("--json-schema") + 1])
     assert schema_arg == llm_base.MUTATION_JSON_SCHEMA
     assert cmd[-2:] == ["--temperature", "0.2"]
 
 
-def test_claude_and_codex_build_command_default_and_template():
-    claude_cfg = config.LLMBackendConfig(
+def test_claude_build_command_hardened_and_template():
+    cfg = config.LLMBackendConfig(
         backend="claude",
         model="claude-sonnet-4-6",
-        extra_args=["--max-turns", "1"],
+        effort="xhigh",
+        extra_args=["--verbose"],
     )
-    claude_cmd = cli_engines.ClaudeCLIEngine(claude_cfg).build_command(
-        "Fix bug",
-        use_json_schema=True,
+    engine = cli_engines.ClaudeCLIEngine(cfg)
+    plain_cmd = engine.build_command("Fix bug", use_json_schema=False)
+    assert plain_cmd[:4] == ["claude", "-p", "--output-format", "json"]
+    assert "Fix bug" not in plain_cmd
+    assert "--bare" not in plain_cmd
+    assert "--strict-mcp-config" in plain_cmd
+    assert "--disable-slash-commands" in plain_cmd
+    assert "--no-session-persistence" in plain_cmd
+    assert plain_cmd[plain_cmd.index("--setting-sources") + 1] == ""
+    assert plain_cmd[plain_cmd.index("--tools") + 1] == ""
+    assert plain_cmd[plain_cmd.index("--max-turns") + 1] == "1"
+    assert plain_cmd[plain_cmd.index("--effort") + 1] == "max"
+    assert (
+        plain_cmd[plain_cmd.index("--system-prompt") + 1]
+        == llm_base.PURE_MUTATOR_SYSTEM_PROMPT
     )
-    assert claude_cmd[:5] == [
-        "claude",
-        "-p",
-        "Fix bug",
-        "--output-format",
-        "json",
-    ]
-    assert claude_cmd[claude_cmd.index("--model") + 1] == "claude-sonnet-4-6"
-    assert "--json-schema" in claude_cmd
-    assert claude_cmd[-2:] == ["--max-turns", "1"]
 
-    claude_tpl = config.LLMBackendConfig(
+    schema_cmd = engine.build_command("Fix bug", use_json_schema=True)
+    assert "--tools" not in schema_cmd
+    assert "--disallowedTools" in schema_cmd
+    assert schema_cmd[schema_cmd.index("--max-turns") + 1] == "2"
+    assert "--json-schema" in schema_cmd
+
+    tpl_cfg = config.LLMBackendConfig(
         backend="claude",
         model="opus",
         command_template=[
@@ -106,42 +164,122 @@ def test_claude_and_codex_build_command_default_and_template():
             "{prompt}",
         ],
     )
-    assert cli_engines.ClaudeCLIEngine(claude_tpl).build_command("hello") == [
+    assert cli_engines.ClaudeCLIEngine(tpl_cfg).build_command("hello") == [
         "claude",
         "--model=opus",
         "--prompt",
         "hello",
     ]
 
-    codex_cfg = config.LLMBackendConfig(
+
+def test_codex_build_command_hardened_and_template(tmp_path):
+    cfg = config.LLMBackendConfig(
         backend="codex",
         model="gpt-5-codex",
-        extra_args=["--sandbox", "read-only"],
+        effort="max",
+        extra_args=["--color", "never"],
     )
-    codex_cmd = cli_engines.CodexCLIEngine(codex_cfg).build_command("Optimize")
-    assert codex_cmd == [
+    cmd = cli_engines.CodexCLIEngine(cfg).build_command(
+        "Optimize",
+        use_json_schema=True,
+        helper_dir=tmp_path,
+    )
+    assert cmd[:7] == [
         "codex",
         "exec",
-        "--json",
-        "--model",
-        "gpt-5-codex",
+        "--skip-git-repo-check",
+        "--ephemeral",
         "--sandbox",
         "read-only",
-        "Optimize",
+        "--json",
     ]
+    assert "project_doc_max_bytes=0" in cmd
+    assert "features.shell_tool=false" in cmd
+    assert 'web_search="disabled"' in cmd
+    assert f'model_instructions_file="{tmp_path / "system.txt"}"' in cmd
+    assert 'model_reasoning_effort="xhigh"' in cmd
+    assert cmd[cmd.index("--model") + 1] == "gpt-5-codex"
+    assert cmd[cmd.index("--output-schema") + 1] == str(
+        tmp_path / "schema.json"
+    )
+    assert cmd[cmd.index("--output-last-message") + 1] == str(
+        tmp_path / "last.txt"
+    )
+    assert cmd[-3:] == ["--color", "never", "-"]
 
-    codex_tpl = config.LLMBackendConfig(
+    tpl_cfg = config.LLMBackendConfig(
         backend="codex",
         model="o3",
         command_template=["{executable}", "run", "-m", "{model}", "{prompt}"],
     )
-    assert cli_engines.CodexCLIEngine(codex_tpl).build_command("go") == [
+    assert cli_engines.CodexCLIEngine(tpl_cfg).build_command("go") == [
         "codex",
         "run",
         "-m",
         "o3",
         "go",
     ]
+
+
+def test_codex_ephemeral_home_symlink_and_last_message(monkeypatch, tmp_path):
+    fake_home = tmp_path / "fake_home"
+    real_auth = fake_home / ".codex" / "auth.json"
+    real_auth.parent.mkdir(parents=True)
+    real_auth.write_text('{"token": "demo"}', encoding="utf-8")
+
+    monkeypatch.setattr(pathlib.Path, "home", lambda: fake_home)
+    monkeypatch.setenv("CLAUDECODE", "1")
+    monkeypatch.setenv("CODEX_THREAD_ID", "nested-thread")
+    monkeypatch.setenv("ANTIGRAVITY_SESSION", "nested-agy")
+
+    observed: dict[str, object] = {}
+
+    def _fake_codex_run(command, **kwargs):
+        env = kwargs["env"]
+        observed["env"] = env
+        observed["input"] = kwargs["input"]
+        codex_home = pathlib.Path(env["CODEX_HOME"])
+        observed["config_exists"] = (codex_home / "config.toml").is_file()
+        auth_link = codex_home / "auth.json"
+        observed["auth_is_symlink"] = auth_link.is_symlink()
+        observed["auth_target"] = auth_link.resolve()
+        last_path = pathlib.Path(
+            command[command.index("--output-last-message") + 1]
+        )
+        schema_path = pathlib.Path(
+            command[command.index("--output-schema") + 1]
+        )
+        observed["schema_valid"] = (
+            json.loads(schema_path.read_text(encoding="utf-8"))
+            == llm_base.MUTATION_JSON_SCHEMA
+        )
+        last_path.write_text(_SAMPLE_DIFF, encoding="utf-8")
+        return subprocess.CompletedProcess(
+            args=command,
+            returncode=0,
+            stdout="",
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_codex_run)
+
+    engine = cli_engines.CodexCLIEngine(
+        config.LLMBackendConfig(backend="codex", max_retries=0)
+    )
+    payload = engine.generate("Mutate via stdin", use_json_schema=True)
+
+    assert observed["input"] == "Mutate via stdin"
+    assert observed["config_exists"] is True
+    assert observed["auth_is_symlink"] is True
+    assert observed["auth_target"] == real_auth.resolve()
+    assert observed["schema_valid"] is True
+    captured_env = observed["env"]
+    assert isinstance(captured_env, dict)
+    assert "CLAUDECODE" not in captured_env
+    assert "CODEX_THREAD_ID" not in captured_env
+    assert "ANTIGRAVITY_SESSION" not in captured_env
+    assert payload.metadata["envelope_format"] == "output_last_message"
+    assert "return x + 2" in payload.diff_text
 
 
 def test_cli_json_ndjson_structured_and_malformed_parsing():
@@ -179,7 +317,7 @@ def test_cli_json_ndjson_structured_and_malformed_parsing():
     assert st_meta["envelope_format"] == "structured_output"
     assert json.loads(st_text)["rationale"] == "Speed up loop"
 
-    malformed = '{"broken": true\n' + _SAMPLE_DIFF
+    malformed = f'{{"broken": true\n{_SAMPLE_DIFF}'
     raw_text, raw_meta = cli_engines.extract_cli_response_text(malformed)
     assert raw_meta["envelope_format"] == "plain_text"
     assert "<<<<<<< SEARCH" in raw_text
@@ -302,6 +440,7 @@ def test_openai_compatible_engine_request_response_and_retry(monkeypatch):
                                 {
                                     "rationale": "Vectorize computation",
                                     "diff": _SAMPLE_DIFF,
+                                    "replacement_block": None,
                                 }
                             ),
                         }
@@ -331,7 +470,16 @@ def test_openai_compatible_engine_request_response_and_retry(monkeypatch):
     assert req.get_header("Authorization") == "Bearer secret-token"
     sent_body = json.loads(req.data.decode("utf-8"))
     assert sent_body["model"] == "qwen2.5-coder-32b"
+    assert sent_body["messages"][0] == {
+        "role": "system",
+        "content": llm_base.PURE_MUTATOR_SYSTEM_PROMPT,
+    }
+    assert sent_body["messages"][1] == {
+        "role": "user",
+        "content": "Optimize kernel",
+    }
     assert sent_body["response_format"]["type"] == "json_schema"
+    assert sent_body["response_format"]["json_schema"]["strict"] is True
     assert payload.rationale == "Vectorize computation"
     assert "return x + 2" in payload.diff_text
     assert payload.metadata["usage"]["total_tokens"] == 123

@@ -114,7 +114,8 @@ task's `config.yaml`.
 llm:
   backend: agy
   model: gemini-2.5-pro     # optional
-  effort: medium            # low | medium | high | xhigh | max
+  effort: medium            # minimal | low | medium | high | xhigh | max
+  isolate_harness: true     # default: pure-API isolation (sandbox + env strip)
   timeout_seconds: 120
   use_json_schema: false    # set true to pass --json-schema
   max_retries: 3
@@ -173,6 +174,57 @@ llm_ensemble:
     effort: high
     weight: 0.4
 ```
+
+## Two-Level Decoupling & Pure-API CLI Isolation
+
+`local-alphaevolve` cleanly decouples **Agent #1 (outer orchestrator)** from
+**Agent #2 (background code mutator)**:
+
+- **Any-on-any (including same-on-same):** Any outer agent (`agy`, `claude`,
+  `codex`) can drive `local-alphaevolve` via CLI or `local-alphaevolve-mcp`
+  while any backend (`agy`, `claude`, `codex`, local `openai`, or a mixed
+  ensemble) — including `agy -> agy`, `claude -> claude`, or `codex -> codex` —
+  runs as the background mutator.
+- **Pure-API isolation (`llm.isolate_harness: true`, default):** Background CLI
+  calls are stripped to behave like stateless LLM API requests:
+  - **Nested-session env sanitization:** Strips parent-harness session and
+    nesting env vars (`CLAUDECODE`, `CLAUDE_CODE_*`, `ANTIGRAVITY_*` while
+    preserving auth/app-data paths, `CODEX_THREAD_ID`, `CODEX_SANDBOX*`,
+    `CODEX_CI`).
+  - **Read-only empty `cwd` & ephemeral config:** Runs inside an empty `0o555`
+    directory with an ephemeral `CODEX_HOME` (symlinking auth only) and strict
+    flags (`--sandbox`, `--strict-mcp-config`, `--setting-sources ""`,
+    `--disable-slash-commands`, `--tools ""`, `-c features.shell_tool=false`,
+    `-c project_doc_max_bytes=0`) to block tools, hooks, recursive MCP loading,
+    and `CLAUDE.md`/`AGENTS.md` inheritance.
+  - **Minimal pure-mutator system prompt:** Replaces the default coding-agent
+    system prompt (where supported, or configurable via `llm.system_prompt`)
+    with a concise AlphaEvolve-style diff mutator instruction.
+
+### Recommended Effort & Ensemble Tiers
+
+Match reasoning effort (`--effort minimal|low|medium|high|xhigh|max`) and
+ensemble weights to your iteration budget (mirroring AlphaEvolve's
+fast/strong/frontier mix):
+
+| Budget | Recommended Mix | Strategy |
+|---|---|---|
+| **5–30 iterations** | 50% strong (`high`) + 50% frontier (`high`/`xhigh`) | `weighted` |
+| **50–150 iterations** | 60% fast (`low`/`medium`) + 25% strong (`high`) + 15% frontier (`high`/`xhigh`) | `weighted` / `ucb1` |
+| **150–300+ iterations** | 70% fast (`low`) + 20% strong (`medium`/`high`) + 10% frontier (`high`/`xhigh`) | `ucb1` |
+| **Hybrid local GPU + frontier** | 70% local `openai` (vLLM/Ollama) + 20% CLI strong + 10% CLI frontier | `ucb1` |
+
+## Benchmarks
+
+`local-alphaevolve` includes a 9-task benchmark suite under
+[`benchmarks/`](benchmarks/README.md) spanning geometry (`circle_packing_26`,
+`heilbronn_triangle_11`, `max_min_ratio_16`), analysis & combinatorics
+(`first_autocorrelation`, `cap_set_8`, `weibull_bin_packing`), black-box
+optimization (`multimodal_optimization`), MoE systems load balancing
+(`moe_expert_placement`), and GPU kernel optimization
+(`triton_fused_rmsnorm_swiglu`). See
+[benchmarks/README.md](benchmarks/README.md) for baselines, SOTA targets, and
+launch commands.
 
 ## Authoring a New Task
 

@@ -10,6 +10,21 @@ from typing import Any
 from local_alphaevolve import models
 from local_alphaevolve import patching
 
+PURE_MUTATOR_SYSTEM_PROMPT = (
+    "You are a pure stateless code mutator inside an automated evolutionary "
+    "optimization loop.\n"
+    "All required problem context, prior programs, metrics, and diagnostics "
+    "are provided in the user message.\n"
+    "Hard rules:\n"
+    "- Never call tools, MCP servers, shell commands, web searches, or file "
+    "operations.\n"
+    "- Never inspect or modify files on disk.\n"
+    "- Propose concrete, syntactically valid improvements targeting the "
+    "evaluation objective and diagnostics.\n"
+    "- Emit ONLY the requested response format (exact SEARCH/REPLACE blocks "
+    "or the requested JSON object) with a brief rationale."
+)
+
 MUTATION_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -17,7 +32,8 @@ MUTATION_JSON_SCHEMA: dict[str, Any] = {
         "diff": {"type": "string"},
         "replacement_block": {"type": ["string", "null"]},
     },
-    "required": ["rationale", "diff"],
+    "required": ["rationale", "diff", "replacement_block"],
+    "additionalProperties": False,
 }
 
 RATE_LIMIT_PATTERNS: tuple[str, ...] = (

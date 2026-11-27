@@ -29,22 +29,27 @@ _TASK_INSTRUCTIONS: tuple[tuple[str, float], ...] = (
     (
         "Propose modifications to the current program that combine the "
         "strengths of the prior programs above to achieve higher scores.",
-        0.25,
+        0.20,
+    ),
+    (
+        "Suggest a bold, unconventional algorithmic idea that nobody else "
+        "would think of.",
+        0.20,
     ),
     (
         "Suggest an algorithmic breakthrough or unconventional idea that "
         "substantially improves the current implementation.",
-        0.20,
+        0.15,
     ),
     (
         "Propose a clean, well-reasoned optimization inspired by domain "
         "and algorithmic expertise to push the primary metric higher.",
-        0.25,
+        0.20,
     ),
     (
         "Identify the main bottleneck or weakness revealed by the current "
         "program's metrics and diagnostics, and design a targeted fix.",
-        0.20,
+        0.15,
     ),
     (
         "Try a qualitatively different heuristic or representation from the "
@@ -288,30 +293,67 @@ def _render_recent_failures(
     return f"# Recent Failed Attempts (Avoid Repeating)\n{joined}"
 
 
-def _render_output_format(use_json_schema: bool) -> str:
-    """Returns output formatting rules for JSON-schema or SEARCH/REPLACE."""
+def _render_search_replace_example() -> str:
+    """Returns a compact 2-block SEARCH/REPLACE few-shot example."""
     search = patching.SEARCH_MARKER
     divider = patching.DIVIDER_MARKER
     replace = patching.REPLACE_MARKER
+    return (
+        "Example (2 coordinated small blocks):\n"
+        "```python\n"
+        f"{search}\n"
+        "    step_size = 0.1\n"
+        f"{divider}\n"
+        "    step_size = 0.05\n"
+        "    decay = 0.99\n"
+        f"{replace}\n"
+        "```\n"
+        "and\n"
+        "```python\n"
+        f"{search}\n"
+        "    return score\n"
+        f"{divider}\n"
+        "    step_size *= decay\n"
+        "    return score\n"
+        f"{replace}\n"
+        "```"
+    )
+
+
+def _render_json_output_format() -> str:
+    """Returns strict JSON output formatting rules."""
+    search = patching.SEARCH_MARKER
+    divider = patching.DIVIDER_MARKER
+    replace = patching.REPLACE_MARKER
+    return (
+        "# Output Format (Strict JSON)\n"
+        "Return ONLY a single valid JSON object with no surrounding "
+        "markdown fences:\n"
+        '{"rationale": "<short explanation of the improvement>", '
+        '"diff": "<one or more SEARCH/REPLACE blocks>", '
+        '"replacement_block": null}\n'
+        "Inside `diff`, use exact SEARCH/REPLACE blocks:\n"
+        f"{search}\n"
+        "<exact existing lines from the mutable code>\n"
+        f"{divider}\n"
+        "<replacement lines>\n"
+        f"{replace}\n"
+        "Every SEARCH section must match the current mutable code "
+        "character-for-character. Break large edits into a series of "
+        "small, consistent blocks. Alternatively, if rewriting the entire "
+        'mutable block is cleaner, set `"diff": ""` and place the full '
+        "mutable replacement code in `replacement_block`."
+    )
+
+
+def _render_output_format(use_json_schema: bool) -> str:
+    """Returns output formatting rules for JSON-schema or SEARCH/REPLACE."""
     if use_json_schema:
-        return (
-            "# Output Format (Strict JSON)\n"
-            "Return ONLY a single valid JSON object with no surrounding "
-            "markdown fences:\n"
-            '{"rationale": "<short explanation of the improvement>", '
-            '"diff": "<one or more SEARCH/REPLACE blocks>", '
-            '"replacement_block": null}\n'
-            "Inside `diff`, use exact SEARCH/REPLACE blocks:\n"
-            f"{search}\n"
-            "<exact existing lines from the mutable code>\n"
-            f"{divider}\n"
-            "<replacement lines>\n"
-            f"{replace}\n"
-            "Every SEARCH section must match the current mutable code "
-            "character-for-character. Alternatively, if rewriting the entire "
-            'mutable block is cleaner, set `"diff": ""` and place the full '
-            "mutable replacement code in `replacement_block`."
-        )
+        return _render_json_output_format()
+    search = patching.SEARCH_MARKER
+    divider = patching.DIVIDER_MARKER
+    replace = patching.REPLACE_MARKER
+    example = _render_search_replace_example()
     return (
         "# SEARCH/REPLACE Block Rules\n"
         "Describe every code change using fenced SEARCH/REPLACE blocks:\n"
@@ -325,10 +367,14 @@ def _render_output_format(use_json_schema: bool) -> str:
         "Rules:\n"
         "- Every SEARCH section must match the current mutable code "
         "character-for-character, including indentation.\n"
-        "- Keep blocks concise with just enough surrounding lines to match "
-        "uniquely.\n"
+        "- Break large edits into a series of small, concise blocks that each "
+        "change a small portion of the mutable code.\n"
+        "- Include just enough surrounding lines to match uniquely and ensure "
+        "all edits are mutually consistent.\n"
         "- Do not modify code outside the mutable block.\n"
-        "- Ensure the resulting Python code is syntactically valid."
+        "- Ensure the resulting Python code is syntactically valid.\n\n"
+        f"{example}\n\n"
+        "ONLY EVER RETURN CODE IN A SEARCH/REPLACE BLOCK!"
     )
 
 

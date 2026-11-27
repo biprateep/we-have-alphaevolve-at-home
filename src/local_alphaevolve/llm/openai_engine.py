@@ -108,15 +108,24 @@ class OpenAICompatibleEngine(base.LLMEngine):
         use_json_schema: bool,
     ) -> urllib.request.Request:
         """Builds an HTTP POST request for the chat completions endpoint."""
+        system_prompt = (
+            self._config.system_prompt
+            if self._config.system_prompt is not None
+            else base.PURE_MUTATOR_SYSTEM_PROMPT
+        )
         body: dict[str, Any] = {
             "model": self._config.model or "default",
-            "messages": [{"role": "user", "content": prompt}],
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
         }
         if use_json_schema or self._config.use_json_schema:
             body["response_format"] = {
                 "type": "json_schema",
                 "json_schema": {
                     "name": "mutation_payload",
+                    "strict": True,
                     "schema": base.MUTATION_JSON_SCHEMA,
                 },
             }

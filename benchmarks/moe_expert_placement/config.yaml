@@ -1,0 +1,168 @@
+name: moe_expert_placement
+problem_description: |
+  Optimize the Mixture-of-Experts (MoE) expert parallelism load-balancing
+  placement algorithm `place_experts(loads, num_gpus, num_replicas_per_gpu)`
+  in pure NumPy (inspired by EPLB / UCB-ADRS).
+  Given positive token routing loads of shape `(num_layers, num_logical_experts)`,
+  return an integer array of shape `(num_layers, num_gpus, num_replicas_per_gpu)`
+  assigning a logical expert ID to every physical GPU slot.
+  Every logical expert must appear at least once per layer; redundant slots
+  split an expert's load evenly across its replicas.
+  Maximize mean per-layer load balance (`mean(gpu_load) / max(gpu_load)`) across
+  Zipfian, bursty, heavy-tail, and outlier routing distributions while keeping
+  total placement latency fast (< 50ms).
+
+seed_program_path: seed_program.py
+
+llm:
+  backend: agy
+  timeout_seconds: 120
+  use_json_schema: false
+  mock_responses:
+    - |
+      Allocate redundant replicas using greedy D'Hondt apportionment (always
+      giving the next slot to the expert with highest load / replica_count) and
+      pack physical replicas onto GPUs via Longest Processing Time (LPT) first.
+
+      ```diff
+      <<<<<<< SEARCH
+          for layer_idx in range(num_layers):
+              flat_assignment = np.arange(total_slots, dtype=np.int64) % num_experts
+              placement[layer_idx] = flat_assignment.reshape(
+                  num_gpus, num_replicas_per_gpu
+              )
+      =======
+          extra_slots = total_slots - num_experts
+          for layer_idx in range(num_layers):
+              layer_loads = loads[layer_idx]
+              counts = np.ones(num_experts, dtype=np.int64)
+              for _ in range(extra_slots):
+                  heaviest = int(np.argmax(layer_loads / counts))
+                  counts[heaviest] += 1
+
+              experts_expanded = np.repeat(
+                  np.arange(num_experts, dtype=np.int64), counts
+              )
+              replica_loads = np.repeat(layer_loads / counts, counts)
+              order = np.argsort(-replica_loads, kind="mergesort")
+
+              gpu_loads = np.zeros(num_gpus, dtype=np.float64)
+              gpu_fill = np.zeros(num_gpus, dtype=np.int64)
+              for idx in order:
+                  available = gpu_fill < num_replicas_per_gpu
+                  masked_loads = np.where(available, gpu_loads, np.inf)
+                  target_gpu = int(np.argmin(masked_loads))
+                  slot = int(gpu_fill[target_gpu])
+                  placement[layer_idx, target_gpu, slot] = experts_expanded[idx]
+                  gpu_loads[target_gpu] += replica_loads[idx]
+                  gpu_fill[target_gpu] += 1
+      >>>>>>> REPLACE
+      ```
+    - |
+      Combine D'Hondt replication and LPT GPU packing with fast pairwise 2-opt
+      slot swaps between the most-loaded and least-loaded GPUs in each layer.
+
+      ```python
+      def place_experts(
+          loads: npt.NDArray[np.float64],
+          num_gpus: int,
+          num_replicas_per_gpu: int,
+      ) -> npt.NDArray[np.int64]:
+          """Assigns MoE experts via D'Hondt replication, LPT packing, and 2-opt.
+
+          Args:
+            loads: Positive routing loads of shape
+              ``(num_layers, num_logical_experts)``.
+            num_gpus: Number of GPUs participating in expert parallelism.
+            num_replicas_per_gpu: Number of physical expert slots per GPU.
+
+          Returns:
+            Integer placement array of shape
+            ``(num_layers, num_gpus, num_replicas_per_gpu)``.
+          """
+          num_layers, num_experts = loads.shape
+          total_slots = num_gpus * num_replicas_per_gpu
+          extra_slots = total_slots - num_experts
+          placement = np.empty(
+              (num_layers, num_gpus, num_replicas_per_gpu),
+              dtype=np.int64,
+          )
+
+          for layer_idx in range(num_layers):
+              layer_loads = loads[layer_idx]
+              counts = np.ones(num_experts, dtype=np.int64)
+              for _ in range(extra_slots):
+                  heaviest = int(np.argmax(layer_loads / counts))
+                  counts[heaviest] += 1
+
+              per_replica = layer_loads / counts
+              experts_expanded = np.repeat(
+                  np.arange(num_experts, dtype=np.int64), counts
+              )
+              replica_loads = np.repeat(per_replica, counts)
+              order = np.argsort(-replica_loads, kind="mergesort")
+
+              layer_plan = np.empty(
+                  (num_gpus, num_replicas_per_gpu), dtype=np.int64
+              )
+              gpu_loads = np.zeros(num_gpus, dtype=np.float64)
+              gpu_fill = np.zeros(num_gpus, dtype=np.int64)
+              for idx in order:
+                  masked = np.where(
+                      gpu_fill < num_replicas_per_gpu, gpu_loads, np.inf
+                  )
+                  gpu = int(np.argmin(masked))
+                  slot = int(gpu_fill[gpu])
+                  layer_plan[gpu, slot] = experts_expanded[idx]
+                  gpu_loads[gpu] += replica_loads[idx]
+                  gpu_fill[gpu] += 1
+
+              for _ in range(24):
+                  max_gpu = int(np.argmax(gpu_loads))
+                  min_gpu = int(np.argmin(gpu_loads))
+                  gap = float(gpu_loads[max_gpu] - gpu_loads[min_gpu])
+                  if gap <= 1e-9:
+                      break
+                  hi_loads = per_replica[layer_plan[max_gpu]]
+                  lo_loads = per_replica[layer_plan[min_gpu]]
+                  diffs = hi_loads[:, None] - lo_loads[None, :]
+                  gains = np.minimum(diffs, gap - diffs)
+                  best_flat = int(np.argmax(gains))
+                  if float(gains.ravel()[best_flat]) <= 1e-9:
+                      break
+                  slot_hi = best_flat // num_replicas_per_gpu
+                  slot_lo = best_flat % num_replicas_per_gpu
+                  delta = float(diffs[slot_hi, slot_lo])
+                  tmp = int(layer_plan[max_gpu, slot_hi])
+                  layer_plan[max_gpu, slot_hi] = layer_plan[min_gpu, slot_lo]
+                  layer_plan[min_gpu, slot_lo] = tmp
+                  gpu_loads[max_gpu] -= delta
+                  gpu_loads[min_gpu] += delta
+
+              placement[layer_idx] = layer_plan
+
+          return placement
+      ```
+
+archive:
+  num_islands: 3
+  island_capacity: 24
+  num_elites: 3
+  num_inspirations: 2
+  elite_sample_prob: 0.5
+  softmax_temperature: 0.15
+  migration_interval: 10
+  feature_bins:
+    max_replica_concentration: [0.0, 1.0, 5]
+    log10_latency_ms: [-1.0, 3.0, 5]
+
+evaluator:
+  evaluator_path: evaluator.py
+  mode: function
+  timeout_seconds: 15.0
+
+evolution:
+  max_iterations: 20
+  max_workers: 1
+  seed: 42
+  evolve_entire_file: false

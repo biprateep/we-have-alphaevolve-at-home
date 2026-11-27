@@ -1,0 +1,73 @@
+name: weibull_bin_packing
+problem_description: |
+  Discover an online bin-packing priority heuristic `priority(item_size, bins_remaining)`
+  for FunSearch-style Weibull item streams (bin capacity 100, item sizes drawn
+  from Weibull(k=3, scale=45) clipped to [1, 100]).
+  All entries in `bins_remaining` fit `item_size`; return a 1D float64 score
+  array of the same shape (the evaluator places the item into the argmax bin).
+  Maximize `score = -train_excess_pct` on 5 Weibull-5k training streams while
+  generalizing cleanly to 3 held-out Weibull-10k test streams reported in
+  `neg_heldout_excess_pct` and diagnostics.
+  Reference: Best Fit ~4.11% train / 3.98% held-out; FunSearch ~0.68% / 0.32%.
+
+seed_program_path: seed_program.py
+
+llm:
+  backend: agy
+  timeout_seconds: 120
+  use_json_schema: false
+  mock_responses:
+    - |
+      Switch from loose-fit to best-fit by negating leftover slack so items
+      pack tightly into existing open bins.
+
+      ```diff
+      <<<<<<< SEARCH
+          return bins_remaining - item_size
+      =======
+          return -(bins_remaining - item_size)
+      >>>>>>> REPLACE
+      ```
+    - |
+      Favor exact fills and complementary slack matching the Weibull mode
+      (~30-52) while strongly penalizing unusable small slivers (1-22).
+
+      ```diff
+      <<<<<<< SEARCH
+          return -(bins_remaining - item_size)
+      =======
+          slack = bins_remaining - item_size
+          scores = -slack
+          scores = np.where(slack == 0.0, 1000.0, scores)
+          scores = np.where(
+              (slack >= 1.0) & (slack <= 22.0),
+              scores - 60.0 + slack,
+              scores,
+          )
+          scores = np.where((slack >= 28.0) & (slack <= 52.0), scores + 18.0, scores)
+          return scores
+      >>>>>>> REPLACE
+      ```
+
+archive:
+  num_islands: 1
+  island_capacity: 24
+  num_elites: 3
+  num_inspirations: 2
+  elite_sample_prob: 0.7
+  softmax_temperature: 0.25
+  migration_interval: 10
+  feature_bins:
+    mean_leftover_slack: [0.0, 20.0, 5]
+    full_bin_fraction: [0.0, 1.0, 5]
+
+evaluator:
+  evaluator_path: evaluator.py
+  mode: function
+  timeout_seconds: 15.0
+
+evolution:
+  max_iterations: 20
+  max_workers: 1
+  seed: 42
+  evolve_entire_file: false

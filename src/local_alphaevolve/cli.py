@@ -20,7 +20,7 @@ from local_alphaevolve import exceptions
 from local_alphaevolve import storage
 
 _SUPPORTED_BACKENDS = ("agy", "claude", "codex", "openai", "mock")
-_SUPPORTED_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_SUPPORTED_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 
 
 def _configure_logging(verbose: bool) -> None:

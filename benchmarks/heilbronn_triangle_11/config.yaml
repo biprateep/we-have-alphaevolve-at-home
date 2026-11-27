@@ -1,0 +1,96 @@
+name: heilbronn_triangle_11
+problem_description: |
+  Solve the Heilbronn triangle problem for n = 11 points inside a unit-area
+  equilateral triangle: maximize the minimum area among all C(11, 3) = 165
+  triangles formed by triples of points.
+  Points are represented in barycentric coordinates (u, v) satisfying u >= 0,
+  v >= 0, and u + v <= 1; the helper `min_area_triangle_ratio(coordinates)`
+  and `compute_triangle_areas(coordinates)` compute exact affine-invariant
+  triangle areas in pure NumPy.
+  Evolve `search_for_best_point_configuration(init_point_set, seed=0)` (and its
+  helper functions inside the EVOLVE-BLOCK). The evaluator runs your search on
+  3 deterministic initial configurations and scores the best valid minimum
+  triangle area achieved.
+  Known benchmarks: random-resampling seed ~0.009-0.014, prior literature SOTA
+  0.0360, AlphaEvolve SOTA > 0.0365.
+
+seed_program_path: seed_program.py
+
+llm:
+  backend: agy
+  timeout_seconds: 120
+  use_json_schema: false
+  mock_responses:
+    - |
+      Target the vertices of the current minimum-area triangle with decaying
+      local simplex perturbations instead of blind global resampling.
+
+      ```python
+      <<<<<<< SEARCH
+          del step_fraction  # Unused in uniform-resampling baseline.
+          proposal = points.copy()
+          cuts = np.sort(rng.random(2))
+          new_point = np.array([cuts[0], cuts[1] - cuts[0]], dtype=np.float64)
+          proposal[int(rng.integers(0, points.shape[0]))] = new_point
+          return proposal
+      =======
+          proposal = points.copy()
+          areas = compute_triangle_areas(proposal)
+          worst_triple = _TRIPLE_ARRAY[int(np.argmin(areas))]
+          target_idx = int(worst_triple[int(rng.integers(0, 3))])
+          sigma = 0.25 * (1.0 - 0.8 * step_fraction)
+          delta = rng.normal(0.0, sigma, size=2)
+          proposal[target_idx] = _project_to_simplex(proposal[target_idx] + delta)
+          return proposal
+      >>>>>>> REPLACE
+      ```
+    - |
+      Add a deterministic multi-scale fine polishing pass focused on the worst
+      triangle vertices after the main search loop.
+
+      ```python
+      <<<<<<< SEARCH
+          del rng  # Unused in baseline.
+          return points
+      =======
+          best = points.copy()
+          best_score = min_area_triangle_ratio(best)
+          for step in range(250):
+              areas = compute_triangle_areas(best)
+              worst_triple = _TRIPLE_ARRAY[int(np.argmin(areas))]
+              target_idx = int(worst_triple[int(rng.integers(0, 3))])
+              scale = 0.08 * (0.25 ** (step / 250.0))
+              candidate = best.copy()
+              candidate[target_idx] = _project_to_simplex(
+                  candidate[target_idx] + rng.normal(0.0, scale, size=2)
+              )
+              score = min_area_triangle_ratio(candidate)
+              if score > best_score:
+                  best_score = score
+                  best = candidate
+          return best
+      >>>>>>> REPLACE
+      ```
+
+archive:
+  num_islands: 3
+  island_capacity: 24
+  num_elites: 3
+  num_inspirations: 2
+  elite_sample_prob: 0.5
+  softmax_temperature: 0.15
+  migration_interval: 10
+  feature_bins:
+    boundary_fraction: [0.0, 0.9, 5]
+    area_cv: [0.4, 1.4, 5]
+
+evaluator:
+  evaluator_path: evaluator.py
+  mode: function
+  timeout_seconds: 15.0
+
+evolution:
+  max_iterations: 20
+  max_workers: 1
+  seed: 42
+  evolve_entire_file: false
