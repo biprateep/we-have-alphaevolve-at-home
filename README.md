@@ -1,0 +1,340 @@
+# We Have AlphaEvolve At Home (`local-alphaevolve`)
+
+A lightweight, local-first, CLI-native evolutionary coding harness inspired by
+Google DeepMind's
+[AlphaEvolve](https://arxiv.org/abs/2506.13131)
+(`google-deepmind/alphaevolve`, Apache 2.0).
+
+## Design & Attribution
+
+`local-alphaevolve` is a clean, superset re-implementation built to run
+evolutionary discovery on local workstations and GPU nodes without Docker or
+paid per-token cloud API keys:
+
+- **Drop-in task & diff compatibility:** Preserves DeepMind's
+  `# EVOLVE-BLOCK-START` / `# EVOLVE-BLOCK-END` markers, `SEARCH/REPLACE`
+  diff blocks, and `scores_to_maximize` evaluator return dictionaries (plus full
+  block replacement and structured JSON output).
+- **CLI-first LLM mutators:** Invokes local subscription coding-agent CLIs
+  (`agy`, `claude`, `codex`) in read-only isolated temporary working directories
+  with process-group timeouts and exponential backoff on rate limits, alongside
+  local OpenAI-compatible HTTP servers (`vLLM`, `Ollama`, DGX Spark) and
+  weighted/UCB1 multi-backend ensembles.
+- **GPU-ready subprocess evaluation:** Replaces Docker with isolated
+  subprocesses supporting custom `python_bin` interpreters, strict process-group
+  wall-clock timeouts, crash/OOM isolation, and per-worker environment variables
+  (e.g. `CUDA_VISIBLE_DEVICES`).
+- **Exact checkpoint & resume:** Atomic `checkpoint.json` snapshots archive
+  populations, MAP-Elites cells, RNG state, prompt sampler RNG state, and engine
+  state so interrupted runs resume bit-for-bit identically.
+
+Attribution: The evolutionary paradigm, `# EVOLVE-BLOCK` markers, and
+`examples/circle_packing` seed/evaluator structure are adapted from Google
+DeepMind's `alphaevolve` (Copyright 2026 Google LLC, Apache License 2.0).
+
+## Quickstart
+
+### Prerequisites (Optional User-Installed Coding CLIs)
+
+`local-alphaevolve` runs offline out of the box using `--backend mock` or
+against any local OpenAI-compatible HTTP endpoint (`vLLM`, `Ollama`, etc.).
+
+If you use a CLI backend (`agy`, `claude`, or `codex`), that CLI is a
+**strictly user-installed prerequisite** — `local-alphaevolve` never bundles,
+downloads, or installs coding-agent CLIs on your behalf. Install and
+authenticate your preferred CLI separately before selecting it:
+
+- `agy` (Antigravity CLI)
+- `claude` (Claude Code CLI)
+- `codex` (OpenAI Codex CLI)
+
+### 1. Install with `uv`
+
+```bash
+uv sync --dev
+```
+
+### 2. Run an offline smoke test (`--backend mock`)
+
+```bash
+uv run local-alphaevolve run \
+  --task examples/bin_packing \
+  --output runs/bin_packing_mock \
+  --backend mock \
+  --iterations 4
+```
+
+Inspect the run summary and best program path:
+
+```bash
+uv run local-alphaevolve inspect runs/bin_packing_mock
+```
+
+### 3. Resume from checkpoint
+
+Continue an existing run with extra iterations (exact RNG & archive state):
+
+```bash
+uv run local-alphaevolve run \
+  --resume runs/bin_packing_mock \
+  --extra-iterations 4
+```
+
+You can also pass `--iterations <total>` to extend the total iteration budget.
+
+### 4. Run live with `agy` (default backend)
+
+```bash
+uv run local-alphaevolve run \
+  --task examples/bin_packing \
+  --output runs/bin_packing_agy \
+  --backend agy \
+  --effort medium \
+  --iterations 10
+```
+
+Or run the circle packing example (`n=16` circles in a unit square):
+
+```bash
+uv run local-alphaevolve run \
+  --task examples/circle_packing \
+  --output runs/circle_packing_agy \
+  --backend agy \
+  --iterations 15
+```
+
+## LLM Backend Configuration
+
+Configure `llm` (single backend) or `llm_ensemble` (multi-backend pool) in your
+task's `config.yaml`.
+
+### Antigravity CLI (`agy`)
+
+```yaml
+llm:
+  backend: agy
+  model: gemini-2.5-pro     # optional
+  effort: medium            # low | medium | high | xhigh | max
+  timeout_seconds: 120
+  use_json_schema: false    # set true to pass --json-schema
+  max_retries: 3
+```
+
+### Claude Code CLI (`claude`)
+
+```yaml
+llm:
+  backend: claude
+  model: claude-sonnet-4-5  # optional
+  timeout_seconds: 120
+  use_json_schema: false
+  # Optional custom command_template supporting {prompt}, {model}, {json_schema}:
+  # command_template: ["claude", "-p", "{prompt}", "--output-format", "json"]
+```
+
+### OpenAI Codex CLI (`codex`)
+
+```yaml
+llm:
+  backend: codex
+  model: o4-mini            # optional
+  timeout_seconds: 120
+```
+
+### Local OpenAI-Compatible Endpoint (vLLM / Ollama / DGX Spark)
+
+```yaml
+llm:
+  backend: openai
+  api_base: http://localhost:8000/v1
+  api_key_env: OPENAI_API_KEY   # optional for local servers
+  model: Qwen/Qwen2.5-Coder-32B-Instruct
+  timeout_seconds: 180
+```
+
+### Multi-Backend Ensemble & UCB1 Bandit
+
+Mix fast local models with frontier subscription CLIs using weighted sampling or
+adaptive UCB1 bandit selection:
+
+```yaml
+evolution:
+  ensemble_strategy: ucb1   # "weighted" or "ucb1"
+  ucb_exploration: 1.4
+
+llm_ensemble:
+  - name: local_qwen
+    backend: openai
+    api_base: http://localhost:8000/v1
+    model: Qwen/Qwen2.5-Coder-32B-Instruct
+    weight: 0.6
+  - name: agy_frontier
+    backend: agy
+    effort: high
+    weight: 0.4
+```
+
+## Authoring a New Task
+
+Create a directory containing three files:
+
+```text
+my_task/
+  seed_program.py
+  evaluator.py
+  config.yaml
+```
+
+### 1. `seed_program.py`
+
+Wrap the mutable code region in `# EVOLVE-BLOCK-START` and `# EVOLVE-BLOCK-END`
+(or set `evolution.evolve_entire_file: true` to evolve the entire file):
+
+```python
+# EVOLVE-BLOCK-START
+def solve(problem_input):
+    return problem_input
+
+
+# EVOLVE-BLOCK-END
+```
+
+### 2. `evaluator.py`
+
+Implement either a Python function `evaluate(program_path: str) -> dict` (default
+`mode: auto` or `mode: function`) or a standalone CLI script (`mode: cli`) that
+prints a JSON object to stdout:
+
+```python
+def evaluate(program_path: str) -> dict[str, object]:
+    # Load program_path, run benchmarks/verification, and return rich diagnostics.
+    return {
+        "passed": True,
+        "score": 0.942,
+        "metrics": {"accuracy": 0.942, "latency_ms": 12.3},
+        "features": {"complexity": 4.0},
+        "diagnostics": "All checks passed; worst-case residual 0.018 on batch 3.",
+        "error": None,
+    }
+```
+
+DeepMind-style `{"scores_to_maximize": {"sum_of_radii": 2.05}}` return dicts are
+also accepted automatically.
+
+### 3. `config.yaml` (with Multi-GPU Workers)
+
+Point `evaluator.python_bin` at your project's CUDA/PyTorch/JAX virtualenv and
+map `worker_envs` to assign one GPU per concurrent worker:
+
+```yaml
+name: custom_gpu_kernel
+problem_description: |
+  Optimize the fused PyTorch/Triton kernel in `seed_program.py` for throughput
+  while matching fp32 reference outputs within 1e-4.
+seed_program_path: seed_program.py
+
+llm:
+  backend: agy
+  effort: high
+
+evaluator:
+  evaluator_path: evaluator.py
+  mode: function
+  python_bin: /path/to/cuda-venv/bin/python
+  timeout_seconds: 120.0
+  env:
+    PYTHONHASHSEED: "0"
+  worker_envs:
+    - CUDA_VISIBLE_DEVICES: "0"
+    - CUDA_VISIBLE_DEVICES: "1"
+
+evolution:
+  max_iterations: 40
+  max_workers: 2
+  seed: 42
+```
+
+## Agent Integration (MCP Server & Skill)
+
+`local-alphaevolve` ships with a dual-mode MCP server (`local-alphaevolve-mcp`)
+and a harness-agnostic agent skill (`skills/local-alphaevolve/SKILL.md`) so
+coding agents (Google Antigravity, Claude Code, OpenAI Codex CLI) can scaffold,
+validate, run, inspect, and resume evolutionary tasks directly.
+
+> **Note:** Coding-agent CLIs (`agy`, `claude`, `codex`) remain strictly
+> user-installed prerequisites and are never bundled, downloaded, or installed
+> by `local-alphaevolve`.
+
+### Install with the Optional `[mcp]` Extra
+
+```bash
+# Install both `local-alphaevolve` and `local-alphaevolve-mcp` from GitHub
+uv tool install "git+https://github.com/biprateep/we-have-alphaevolve-at-home.git[mcp]"
+
+# Or from a local clone
+uv tool install --editable ".[mcp]"
+```
+
+The MCP server exposes 8 tools: `ping`, `list_backends`, `scaffold_task`,
+`validate_task`, `run_evolution`, `resume_evolution`, `inspect_run`, and
+`get_best_program`. All 8 tools also work in zero-dependency CLI JSON mode
+without installing `[mcp]`:
+
+```bash
+local-alphaevolve-mcp list
+local-alphaevolve-mcp call ping '{}'
+```
+
+### Register the MCP Server
+
+- **Google Antigravity** (`~/.gemini/config/mcp_config.json`):
+  ```json
+  {
+    "mcpServers": {
+      "local-alphaevolve": {
+        "command": "local-alphaevolve-mcp",
+        "args": []
+      }
+    }
+  }
+  ```
+- **Claude Code**:
+  ```bash
+  claude mcp add --scope user local-alphaevolve -- local-alphaevolve-mcp
+  ```
+- **OpenAI Codex CLI** (`~/.codex/config.toml`):
+  ```toml
+  [mcp_servers.local-alphaevolve]
+  command = "local-alphaevolve-mcp"
+  args = []
+  ```
+
+### Install the Agent Skill
+
+Symlink or copy `skills/local-alphaevolve` into your agent's skills directory
+(see [skills/local-alphaevolve/SKILL.md](skills/local-alphaevolve/SKILL.md)):
+
+```bash
+# Google Antigravity
+ln -s /path/to/local-alphaevolve/skills/local-alphaevolve ~/.gemini/config/skills/local-alphaevolve
+
+# Claude Code
+ln -s /path/to/local-alphaevolve/skills/local-alphaevolve ~/.claude/skills/local-alphaevolve
+
+# OpenAI Codex CLI
+ln -s /path/to/local-alphaevolve/skills/local-alphaevolve ~/.codex/skills/local-alphaevolve
+```
+
+## Run Directory Layout
+
+Every run writes self-contained artifacts under `--output <run_dir>`:
+
+- `task_config.json`: Resolved task configuration snapshot.
+- `checkpoint.json`: Atomic checkpoint (archive, RNG states, engine state, stats).
+- `best_program.py`: Best valid program discovered so far.
+- `trace.jsonl`: Append-only record of every iteration, status, diff, and score.
+- `llm_calls/`: Per-iteration prompt and raw LLM response logs.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).

@@ -1,0 +1,146 @@
+name: circle_packing_16
+problem_description: |
+  Maximize the sum of radii of 16 non-overlapping circles packed inside the
+  unit square [0, 1] x [0, 1] by evolving `construct_packing(num_circles=16)`
+  and `compute_max_radii(centers)`.
+  Every circle i with center (x_i, y_i) and radius r_i >= 0 must satisfy:
+  - Boundary: r_i <= x_i <= 1 - r_i and r_i <= y_i <= 1 - r_i
+  - Non-overlap: ||center_i - center_j||_2 >= r_i + r_j for all i != j.
+  A 4x4 uniform grid achieves sum_of_radii = 2.0; variable-radius and
+  staggered/optimized layouts can surpass 2.0.
+
+seed_program_path: seed_program.py
+
+llm:
+  backend: agy
+  timeout_seconds: 120
+  use_json_schema: false
+  mock_responses:
+    - |
+      Replace the concentric rings with a clean 4x4 grid centered at
+      0.125, 0.375, 0.625, 0.875 to raise sum_of_radii to 2.0.
+
+      ```diff
+      <<<<<<< SEARCH
+          if num_circles >= 1:
+              centers[0] = [0.5, 0.5]
+
+          inner_count = min(5, max(0, num_circles - 1))
+          for index in range(inner_count):
+              angle = 2.0 * np.pi * index / inner_count
+              centers[index + 1] = [
+                  0.5 + 0.24 * np.cos(angle),
+                  0.5 + 0.24 * np.sin(angle),
+              ]
+
+          outer_start = 1 + inner_count
+          outer_count = max(0, num_circles - outer_start)
+          for index in range(outer_count):
+              angle = 2.0 * np.pi * index / max(1, outer_count)
+              centers[outer_start + index] = [
+                  0.5 + 0.43 * np.cos(angle),
+                  0.5 + 0.43 * np.sin(angle),
+              ]
+
+          centers = np.clip(centers, 0.02, 0.98)
+      =======
+          grid_coords = np.linspace(0.125, 0.875, 4)
+          index = 0
+          for y_val in grid_coords:
+              for x_val in grid_coords:
+                  if index < num_circles:
+                      centers[index] = [x_val, y_val]
+                      index += 1
+      >>>>>>> REPLACE
+      ```
+    - |
+      Use a slightly expanded corner-aware 4x4 layout with greedy iterative
+      radius inflation to improve total radii beyond a uniform grid.
+
+      ```python
+      def construct_packing(
+          num_circles: int = 16,
+      ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64], float]:
+          """Constructs a staggered 16-circle arrangement with greedy radii.
+
+          Args:
+              num_circles: Number of circles to place inside ``[0, 1] x [0, 1]``.
+
+          Returns:
+              Tuple ``(centers, radii, sum_of_radii)``.
+          """
+          coords = np.array([0.122, 0.372, 0.628, 0.878], dtype=np.float64)
+          centers = np.zeros((num_circles, 2), dtype=np.float64)
+          index = 0
+          for row_idx, y_val in enumerate(coords):
+              shift = 0.015 if row_idx % 2 == 1 else -0.015
+              for x_val in coords:
+                  if index < num_circles:
+                      centers[index] = [
+                          float(np.clip(x_val + shift, 0.11, 0.89)),
+                          float(y_val),
+                      ]
+                      index += 1
+          radii = compute_max_radii(centers)
+          return centers, radii, float(np.sum(radii))
+
+
+      def compute_max_radii(
+          centers: npt.NDArray[np.float64],
+      ) -> npt.NDArray[np.float64]:
+          """Computes valid radii via pairwise scaling and greedy growth.
+
+          Args:
+              centers: Circle centers of shape ``(num_circles, 2)``.
+
+          Returns:
+              Valid radii array of shape ``(num_circles,)``.
+          """
+          count = centers.shape[0]
+          border_limits = np.minimum(
+              np.minimum(centers[:, 0], 1.0 - centers[:, 0]),
+              np.minimum(centers[:, 1], 1.0 - centers[:, 1]),
+          )
+          radii = border_limits.copy()
+          diff = centers[:, None, :] - centers[None, :, :]
+          dists = np.linalg.norm(diff, axis=-1)
+          for i in range(count):
+              for j in range(i + 1, count):
+                  dist = float(dists[i, j])
+                  if radii[i] + radii[j] > dist:
+                      scale = dist / (radii[i] + radii[j] + 1e-9)
+                      radii[i] *= scale
+                      radii[j] *= scale
+
+          for _ in range(4):
+              for i in range(count):
+                  max_r = float(border_limits[i])
+                  for j in range(count):
+                      if i != j:
+                          max_r = min(max_r, float(dists[i, j]) - float(radii[j]))
+                  radii[i] = max(0.0, max_r - 1e-9)
+          return radii
+      ```
+
+archive:
+  num_islands: 2
+  island_capacity: 24
+  num_elites: 3
+  num_inspirations: 2
+  elite_sample_prob: 0.5
+  softmax_temperature: 0.15
+  migration_interval: 10
+  feature_bins:
+    radius_std: [0.0, 0.08, 4]
+    area_coverage: [0.4, 0.85, 5]
+
+evaluator:
+  evaluator_path: evaluator.py
+  mode: function
+  timeout_seconds: 15.0
+
+evolution:
+  max_iterations: 10
+  max_workers: 1
+  seed: 42
+  evolve_entire_file: false

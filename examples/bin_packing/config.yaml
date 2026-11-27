@@ -1,0 +1,132 @@
+name: online_bin_packing
+problem_description: |
+  Optimize the online 1D bin-packing heuristic `select_bin(item_size, bin_remaining)`.
+  Items arrive sequentially with sizes in (0.0, 1.0] across uniform, bimodal, and
+  skewed distributions, and each bin has capacity 1.0.
+  Return an existing bin index `i` where `bin_remaining[i] >= item_size - 1e-9`,
+  or return `-1` to open a new bin.
+  Maximize overall packing efficiency (`total_item_volume / total_bins_used`),
+  reducing excess bins over the L1 lower bound while keeping runtime fast.
+
+seed_program_path: seed_program.py
+
+llm:
+  backend: agy
+  timeout_seconds: 120
+  use_json_schema: false
+  mock_responses:
+    - |
+      Switch from first-fit to best-fit so each item leaves the smallest valid
+      remaining slack in an open bin.
+
+      ```diff
+      <<<<<<< SEARCH
+          tolerance = 1e-9
+          for bin_index, remaining in enumerate(bin_remaining):
+              if remaining + tolerance >= item_size:
+                  return bin_index
+          return -1
+      =======
+          tolerance = 1e-9
+          best_index = -1
+          best_slack = float("inf")
+          for bin_index, remaining in enumerate(bin_remaining):
+              if remaining + tolerance >= item_size:
+                  slack = remaining - item_size
+                  if slack < best_slack:
+                      best_slack = slack
+                      best_index = bin_index
+          return best_index
+      >>>>>>> REPLACE
+      ```
+    - |
+      Prefer exact or near-exact fills while mildly penalizing tiny unusable
+      slivers so medium items still have room in open bins.
+
+      ```python
+      def select_bin(
+          item_size: float,
+          bin_remaining: Sequence[float],
+      ) -> int:
+          """Selects a bin using slack-aware best-fit scoring.
+
+          Args:
+              item_size: Size of the incoming item in ``(0.0, 1.0]``.
+              bin_remaining: Remaining capacity for each currently open bin.
+
+          Returns:
+              Zero-based index of the selected open bin, or ``-1`` for a new bin.
+          """
+          tolerance = 1e-9
+          best_index = -1
+          best_cost = float("inf")
+          for bin_index, remaining in enumerate(bin_remaining):
+              if remaining + tolerance < item_size:
+                  continue
+              slack = max(0.0, remaining - item_size)
+              penalty = 0.08 if 0.015 < slack < 0.075 else 0.0
+              cost = slack + penalty
+              if cost < best_cost:
+                  best_cost = cost
+                  best_index = bin_index
+          return best_index
+      ```
+    - |
+      Use tighter sliver avoidance tuned to the minimum item size (~0.05) so
+      bins are either nearly closed or retain space for small future items.
+
+      ```python
+      def select_bin(
+          item_size: float,
+          bin_remaining: Sequence[float],
+      ) -> int:
+          """Selects a bin using minimum-item-aware best-fit scoring.
+
+          Args:
+              item_size: Size of the incoming item in ``(0.0, 1.0]``.
+              bin_remaining: Remaining capacity for each currently open bin.
+
+          Returns:
+              Zero-based index of the selected open bin, or ``-1`` for a new bin.
+          """
+          tolerance = 1e-9
+          best_index = -1
+          best_cost = float("inf")
+          for bin_index, remaining in enumerate(bin_remaining):
+              if remaining + tolerance < item_size:
+                  continue
+              slack = max(0.0, remaining - item_size)
+              if slack < 0.01:
+                  cost = slack
+              elif slack < 0.06:
+                  cost = slack + 0.12
+              else:
+                  cost = slack
+              if cost < best_cost:
+                  best_cost = cost
+                  best_index = bin_index
+          return best_index
+      ```
+
+archive:
+  num_islands: 2
+  island_capacity: 24
+  num_elites: 3
+  num_inspirations: 2
+  elite_sample_prob: 0.5
+  softmax_temperature: 0.1
+  migration_interval: 10
+  feature_bins:
+    mean_waste: [0.0, 0.25, 5]
+    bin_variance: [0.0, 0.08, 4]
+
+evaluator:
+  evaluator_path: evaluator.py
+  mode: function
+  timeout_seconds: 15.0
+
+evolution:
+  max_iterations: 10
+  max_workers: 1
+  seed: 42
+  evolve_entire_file: false
