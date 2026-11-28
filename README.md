@@ -70,17 +70,33 @@ Inspect the run summary and best program path:
 uv run local-alphaevolve inspect runs/bin_packing_mock
 ```
 
-### 3. Resume from checkpoint
+### 3. Flexible Budgets & Graceful Resume
 
-Continue an existing run with extra iterations (exact RNG & archive state):
+Stop evolution by iteration count, wall-clock time, target score, stagnation
+patience, or `Ctrl-C` (`SIGINT`/`SIGTERM`), then resume from the exact atomic
+checkpoint:
 
 ```bash
+# Run without a fixed iteration cap, stopping on 15m wall time, target score,
+# or 10 stagnant iterations (Ctrl-C finishes the active step and checkpoints)
+uv run local-alphaevolve run \
+  --task examples/circle_packing \
+  --output runs/circle_packing_flex \
+  --backend agy \
+  --unlimited \
+  --max-time 15m \
+  --target-score 2.05 \
+  --max-stagnant 10
+
+# Continue an existing run with extra iterations (exact RNG & archive state)
 uv run local-alphaevolve run \
   --resume runs/bin_packing_mock \
   --extra-iterations 4
 ```
 
-You can also pass `--iterations <total>` to extend the total iteration budget.
+You can also pass `--iterations <total>` to extend the total iteration budget,
+or override `--max-time` (supports plain seconds or `s`/`m`/`h`/`d` suffixes),
+`--target-score`, `--max-stagnant`, and `--ensemble-strategy` on `--resume`.
 
 ### 4. Run live with `agy` (default backend)
 
@@ -153,26 +169,54 @@ llm:
   timeout_seconds: 180
 ```
 
-### Multi-Backend Ensemble & UCB1 Bandit
+### Multi-Backend Ensemble, Cost-Aware UCB & Stagnation-Escalating Routing
 
-Mix fast local models with frontier subscription CLIs using weighted sampling or
-adaptive UCB1 bandit selection:
+Mix fast local models with frontier subscription CLIs using four routing
+strategies (`evolution.ensemble_strategy` or `--ensemble-strategy`):
+
+- `weighted`: Seeded weighted random selection.
+- `ucb1`: Classic UCB1 multi-armed bandit.
+- `discounted_ucb`: Non-stationary, cost-aware UCB discounting past rewards by
+  `ucb_discount` (default `0.9`) and normalizing mean reward by
+  `sqrt(cost_weight)`.
+- `tiered`: Stagnation- and failure-escalating router across `fast`, `medium`,
+  and `frontier` tiers — starts on `fast`, escalates to `medium` after
+  `stagnation_escalation_steps` stagnant steps (or 2 consecutive failures) and
+  to `frontier` after `2 * stagnation_escalation_steps` (or 3 consecutive
+  failures), plus periodic frontier breakthroughs every `frontier_cadence`
+  iterations.
 
 ```yaml
 evolution:
-  ensemble_strategy: ucb1   # "weighted" or "ucb1"
+  ensemble_strategy: tiered   # weighted | ucb1 | discounted_ucb | tiered
   ucb_exploration: 1.4
+  ucb_discount: 0.9
+  stagnation_escalation_steps: 4
+  frontier_cadence: 10
+  max_iterations: null        # optional: omit/null for unlimited
+  max_wall_time_seconds: 900  # optional: 15m budget
+  max_stagnant_iterations: 12 # optional: early stop on plateau
 
 llm_ensemble:
   - name: local_qwen
     backend: openai
     api_base: http://localhost:8000/v1
     model: Qwen/Qwen2.5-Coder-32B-Instruct
+    tier: fast
+    cost_weight: 0.25
     weight: 0.6
+  - name: agy_medium
+    backend: agy
+    effort: medium
+    tier: medium
+    cost_weight: 1.0
+    weight: 0.25
   - name: agy_frontier
     backend: agy
     effort: high
-    weight: 0.4
+    tier: frontier
+    cost_weight: 3.0
+    weight: 0.15
 ```
 
 ## Two-Level Decoupling & Pure-API CLI Isolation
@@ -327,15 +371,42 @@ uv tool install "git+https://github.com/biprateep/we-have-alphaevolve-at-home.gi
 uv tool install --editable ".[mcp]"
 ```
 
-The MCP server exposes 8 tools: `ping`, `list_backends`, `scaffold_task`,
-`validate_task`, `run_evolution`, `resume_evolution`, `inspect_run`, and
-`get_best_program`. All 8 tools also work in zero-dependency CLI JSON mode
-without installing `[mcp]`:
+The MCP server exposes 10 tools: `ping`, `list_backends`, `scaffold_task`,
+`validate_task`, `get_launch_questionnaire`, `configure_task`,
+`run_evolution`, `resume_evolution`, `inspect_run`, and `get_best_program`.
+All 10 tools also work in zero-dependency CLI JSON mode without installing
+`[mcp]`:
 
 ```bash
 local-alphaevolve-mcp list
 local-alphaevolve-mcp call ping '{}'
+local-alphaevolve-mcp call get_launch_questionnaire '{"task_dir": "examples/bin_packing"}'
 ```
+
+### Two-Round Interactive Pre-Launch Handover
+
+When driven through `skills/local-alphaevolve/SKILL.md` (or via MCP), coding
+agents run an agent-agnostic two-round pre-launch handover right after
+`validate_task` passes:
+
+1. Call `get_launch_questionnaire(task_dir, seed_runtime_seconds=...)` to build
+   two tailored 3-question rounds based on detected installed CLIs (`agy`,
+   `claude`, `codex`) and seed runtime:
+   - **Round 1 (`backend_routing`):** Backend / cross-CLI ensemble,
+     routing & effort tier (`tiered`, `discounted_ucb`, or single-backend), and
+     isolation / schema mode.
+   - **Round 2 (`budget_search`):** Stopping budget (iteration / wall-time /
+     open-ended), island & worker concurrency, and early-stop guardrails
+     (`max_stagnant_iterations` / `target_score`).
+2. Render each round using the active harness's native multiple-choice prompt
+   with the tailored `(Recommended)` choice first:
+   - **Google Antigravity:** `ask_question`
+   - **Claude Code:** `AskUserQuestion`
+   - **OpenAI Codex CLI:** `request_user_input`
+   - **Fallback (any harness):** numbered markdown list
+3. Apply choices (plus any custom overrides) atomically to `config.yaml` via
+   `configure_task(task_dir, selections=..., overrides=...)` before launching
+   `run_evolution`.
 
 ### Register the MCP Server
 

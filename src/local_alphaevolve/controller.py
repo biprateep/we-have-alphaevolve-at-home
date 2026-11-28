@@ -11,6 +11,8 @@ import dataclasses
 import logging
 import math
 import pathlib
+import signal
+import threading
 import time
 from typing import Any
 
@@ -106,6 +108,7 @@ class _IterationWorkItem:
     island_id: int
     prompt: str
     use_json_schema: bool
+    routing_context: llm_base.RoutingContext
 
 
 @dataclasses.dataclass
@@ -188,6 +191,13 @@ class EvolutionController:
         self._next_iteration = 1
         self._recent_failures: list[models.TraceRecord] = []
         self._stats: dict[str, int] = _default_stats()
+        self._stagnant_iterations = 0
+        self._recent_failure_streak = 0
+        self._elapsed_wall_time_seconds = 0.0
+        self._stop_reason: str | None = None
+        self._stop_requested = False
+        self._run_start_monotonic: float | None = None
+        self._run_base_elapsed = 0.0
 
     @classmethod
     def resume(
@@ -262,6 +272,28 @@ class EvolutionController:
         """Number of evolution iterations completed so far."""
         return max(0, self._next_iteration - 1)
 
+    @property
+    def stop_reason(self) -> str | None:
+        """Reason the most recent run terminated, or None if not stopped."""
+        return self._stop_reason
+
+    def request_stop(self) -> None:
+        """Requests a clean stop after the current iteration commits."""
+        self._stop_requested = True
+
+    def _handle_stop_signal(self, signum: int, frame: Any) -> None:
+        """Signal handler setting a graceful stop flag for SIGINT/SIGTERM."""
+        del signum, frame  # Unused.
+        self._stop_requested = True
+
+    def _current_elapsed_seconds(self) -> float:
+        """Returns cumulative wall-clock runtime across the run and resumes."""
+        if self._run_start_monotonic is None:
+            return self._elapsed_wall_time_seconds
+        return self._run_base_elapsed + (
+            time.monotonic() - self._run_start_monotonic
+        )
+
     def load_checkpoint_state(self, checkpoint: Mapping[str, Any]) -> None:
         """Restores archive, RNG, engine, and stats state from checkpoint.
 
@@ -289,6 +321,19 @@ class EvolutionController:
 
         self._seed_initialized = bool(checkpoint.get("seed_initialized", True))
         self._next_iteration = int(checkpoint.get("next_iteration", 1))
+        self._stagnant_iterations = int(
+            checkpoint.get("stagnant_iterations", 0)
+        )
+        self._recent_failure_streak = int(
+            checkpoint.get("recent_failure_streak", 0)
+        )
+        self._elapsed_wall_time_seconds = float(
+            checkpoint.get("elapsed_wall_time_seconds", 0.0)
+        )
+        raw_stop_reason = checkpoint.get("stop_reason")
+        self._stop_reason = (
+            str(raw_stop_reason) if raw_stop_reason is not None else None
+        )
 
         raw_failures = checkpoint.get("recent_failures", [])
         self._recent_failures = [
@@ -315,10 +360,15 @@ class EvolutionController:
 
     def _save_checkpoint(self) -> None:
         """Atomically writes the current controller state to checkpoint.json."""
+        self._elapsed_wall_time_seconds = self._current_elapsed_seconds()
         state: dict[str, Any] = {
             "version": _CHECKPOINT_VERSION,
             "seed_initialized": self._seed_initialized,
             "next_iteration": self._next_iteration,
+            "stagnant_iterations": self._stagnant_iterations,
+            "recent_failure_streak": self._recent_failure_streak,
+            "elapsed_wall_time_seconds": self._elapsed_wall_time_seconds,
+            "stop_reason": self._stop_reason,
             "archive_state": self.archive.to_state(),
             "prompt_rng_state": self.prompt_sampler.to_state(),
             "engine_state": self.engine.to_state(),
@@ -413,6 +463,12 @@ class EvolutionController:
             use_json_schema=use_json_schema,
             recent_failures=self._recent_failures[-_PROMPT_RECENT_FAILURES:],
         )
+        routing_context = llm_base.RoutingContext(
+            iteration=iteration,
+            stagnant_iterations=self._stagnant_iterations,
+            recent_failure_streak=self._recent_failure_streak,
+            island_id=island_id,
+        )
         return _IterationWorkItem(
             iteration=iteration,
             worker_index=worker_index,
@@ -420,6 +476,7 @@ class EvolutionController:
             island_id=island_id,
             prompt=prompt,
             use_json_schema=use_json_schema,
+            routing_context=routing_context,
         )
 
     def _execute_work_item(
@@ -427,6 +484,7 @@ class EvolutionController:
         work_item: _IterationWorkItem,
     ) -> _IterationOutcome:
         """Runs LLM generation, patching, syntax validation, and evaluation."""
+        self.engine.set_routing_context(work_item.routing_context)
         try:
             payload = self.engine.generate(
                 work_item.prompt,
@@ -511,6 +569,8 @@ class EvolutionController:
 
         if outcome.status == "llm_error":
             self._stats["llm_errors"] += 1
+            self._stagnant_iterations += 1
+            self._recent_failure_streak += 1
             trace = models.TraceRecord(
                 iteration=iteration,
                 status="llm_error",
@@ -544,6 +604,8 @@ class EvolutionController:
                 else "patch_errors"
             )
             self._stats[stat_key] += 1
+            self._stagnant_iterations += 1
+            self._recent_failure_streak += 1
             self.engine.record_outcome(engine_name, 0.0)
             trace = models.TraceRecord(
                 iteration=iteration,
@@ -595,6 +657,16 @@ class EvolutionController:
 
         candidate_id: str | None = None
         if eval_result.passed:
+            self._recent_failure_streak = 0
+            improved_global_best = math.isfinite(eval_result.score) and (
+                not math.isfinite(previous_best_score)
+                or eval_result.score > previous_best_score
+            )
+            if improved_global_best:
+                self._stagnant_iterations = 0
+            else:
+                self._stagnant_iterations += 1
+
             candidate_id = f"cand_{iteration:05d}"
             candidate = models.ProgramCandidate(
                 program_id=candidate_id,
@@ -621,6 +693,8 @@ class EvolutionController:
                 self.storage.save_best_program(current_best.code)
         else:
             self._stats["failed_eval"] += 1
+            self._stagnant_iterations += 1
+            self._recent_failure_streak += 1
             final_status = "eval_failed"
 
         trace = models.TraceRecord(
@@ -652,16 +726,54 @@ class EvolutionController:
             engine_name,
         )
 
+    def _check_stop_reason(
+        self,
+        target_iterations: int | None,
+    ) -> str | None:
+        """Evaluates configured stopping criteria and returns stop reason."""
+        if self._stop_requested:
+            return "interrupted"
+        if (
+            target_iterations is not None
+            and self._next_iteration > target_iterations
+        ):
+            return "max_iterations"
+        target_score = self.task_config.evolution.target_score
+        if target_score is not None:
+            best = self.archive.get_best()
+            if (
+                best is not None
+                and best.eval_result.passed
+                and math.isfinite(best.eval_result.score)
+                and best.eval_result.score >= target_score
+            ):
+                return "target_score"
+        max_stagnant = self.task_config.evolution.max_stagnant_iterations
+        if (
+            max_stagnant is not None
+            and self._stagnant_iterations >= max_stagnant
+        ):
+            return "max_stagnant_iterations"
+        max_wall = self.task_config.evolution.max_wall_time_seconds
+        if max_wall is not None and self._current_elapsed_seconds() >= max_wall:
+            return "max_wall_time"
+        return None
+
     def run(
         self,
         additional_iterations: int | None = None,
     ) -> models.ProgramCandidate | None:
-        """Executes evolutionary search until the target iteration count.
+        """Executes evolutionary search until any stopping criterion triggers.
+
+        Supports fixed iteration budgets, unlimited iteration runs bounded by
+        wall time / target score / stagnation limits, and graceful SIGINT or
+        SIGTERM interruption with atomic checkpoint persistence.
 
         Args:
             additional_iterations: Optional number of iterations to execute on
-                top of already completed iterations. When omitted, runs up to
-                ``task_config.evolution.max_iterations``.
+                top of already completed iterations. When omitted, runs until
+                ``task_config.evolution.max_iterations`` (if set) or another
+                stopping criterion triggers.
 
         Returns:
             The best ``ProgramCandidate`` in the archive after the run, or
@@ -674,71 +786,124 @@ class EvolutionController:
             else:
                 self._initialize_seed()
 
-        completed = max(0, self._next_iteration - 1)
+        completed = self.completed_iterations
         if additional_iterations is not None:
             if additional_iterations < 0:
                 raise ValueError(
                     "additional_iterations must be non-negative: "
                     f"{additional_iterations=}"
                 )
-            target_iterations = completed + additional_iterations
-            self.task_config.evolution.max_iterations = max(
-                self.task_config.evolution.max_iterations,
-                target_iterations,
+            next_target = completed + additional_iterations
+            target_iterations: int | None = next_target
+            current_max = self.task_config.evolution.max_iterations
+            self.task_config.evolution.max_iterations = (
+                max(current_max, next_target)
+                if current_max is not None
+                else next_target
             )
             self.storage.save_task_config(self.task_config)
         else:
             target_iterations = self.task_config.evolution.max_iterations
 
-        if self._next_iteration > target_iterations:
-            return self.archive.get_best()
+        self._stop_requested = False
+        self._stop_reason = None
+        self._run_base_elapsed = self._elapsed_wall_time_seconds
+        self._run_start_monotonic = time.monotonic()
 
-        max_workers = max(1, self.task_config.evolution.max_workers)
-        if max_workers == 1:
-            while self._next_iteration <= target_iterations:
-                work_item = self._prepare_work_item(
-                    iteration=self._next_iteration,
-                    worker_index=0,
-                )
-                outcome = self._execute_work_item(work_item)
-                self._commit_outcome(outcome)
-        else:
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=max_workers,
-            ) as executor:
-                while self._next_iteration <= target_iterations:
-                    remaining = target_iterations - self._next_iteration + 1
-                    batch_size = min(max_workers, remaining)
-                    batch_items = [
-                        self._prepare_work_item(
-                            iteration=self._next_iteration + offset,
-                            worker_index=offset,
-                        )
-                        for offset in range(batch_size)
-                    ]
-                    futures = [
-                        executor.submit(self._execute_work_item, item)
-                        for item in batch_items
-                    ]
-                    for future in futures:
-                        self._commit_outcome(future.result())
+        installed_signals = False
+        prev_sigint: Any = None
+        prev_sigterm: Any = None
+        if threading.current_thread() is threading.main_thread():
+            prev_sigint = signal.getsignal(signal.SIGINT)
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            signal.signal(signal.SIGINT, self._handle_stop_signal)
+            signal.signal(signal.SIGTERM, self._handle_stop_signal)
+            installed_signals = True
 
+        try:
+            max_workers = max(1, self.task_config.evolution.max_workers)
+            if max_workers == 1:
+                while True:
+                    reason = self._check_stop_reason(target_iterations)
+                    if reason is not None:
+                        self._stop_reason = reason
+                        break
+                    work_item = self._prepare_work_item(
+                        iteration=self._next_iteration,
+                        worker_index=0,
+                    )
+                    outcome = self._execute_work_item(work_item)
+                    self._commit_outcome(outcome)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=max_workers,
+                ) as executor:
+                    while True:
+                        reason = self._check_stop_reason(target_iterations)
+                        if reason is not None:
+                            self._stop_reason = reason
+                            break
+                        if target_iterations is None:
+                            batch_size = max_workers
+                        else:
+                            remaining = (
+                                target_iterations - self._next_iteration + 1
+                            )
+                            batch_size = min(max_workers, remaining)
+                        batch_items = [
+                            self._prepare_work_item(
+                                iteration=self._next_iteration + offset,
+                                worker_index=offset,
+                            )
+                            for offset in range(batch_size)
+                        ]
+                        futures = [
+                            executor.submit(self._execute_work_item, item)
+                            for item in batch_items
+                        ]
+                        for future in futures:
+                            self._commit_outcome(future.result())
+            self._save_checkpoint()
+        finally:
+            self._elapsed_wall_time_seconds = self._current_elapsed_seconds()
+            self._run_start_monotonic = None
+            if installed_signals:
+                signal.signal(signal.SIGINT, prev_sigint)
+                signal.signal(signal.SIGTERM, prev_sigterm)
+
+        logger.info(
+            "Evolution stopped (%s) after %d iterations (%.2fs elapsed).",
+            self._stop_reason,
+            self.completed_iterations,
+            self._elapsed_wall_time_seconds,
+        )
         return self.archive.get_best()
 
     def get_summary(self) -> dict[str, Any]:
         """Returns a compact dictionary summarizing run progress and best score.
 
         Returns:
-            Summary dictionary with run paths, iteration counts, archive sizes,
-            best program details, and outcome statistics.
+            Summary dictionary with run paths, iteration counts, stopping
+            metadata, archive sizes, best program details, and statistics.
         """
         best = self.archive.get_best()
         best_path = self.run_dir / "best_program.py"
         return {
             "task_name": self.task_config.name,
             "run_dir": str(self.run_dir),
-            "completed_iterations": max(0, self._next_iteration - 1),
+            "completed_iterations": self.completed_iterations,
             "max_iterations": self.task_config.evolution.max_iterations,
+            "max_wall_time_seconds": (
+                self.task_config.evolution.max_wall_time_seconds
+            ),
+            "target_score": self.task_config.evolution.target_score,
+            "max_stagnant_iterations": (
+                self.task_config.evolution.max_stagnant_iterations
+            ),
+            "stagnant_iterations": self._stagnant_iterations,
+            "recent_failure_streak": self._recent_failure_streak,
+            "elapsed_wall_time_seconds": self._current_elapsed_seconds(),
+            "stop_reason": self._stop_reason,
             "archive_size": self.archive.size,
             "pareto_front_size": len(self.archive.get_pareto_front()),
             "best_program_id": best.program_id if best is not None else None,

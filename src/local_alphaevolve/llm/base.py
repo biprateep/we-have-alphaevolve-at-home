@@ -4,11 +4,61 @@
 
 import abc
 from collections.abc import Mapping
+import dataclasses
 import random
 from typing import Any
 
 from local_alphaevolve import models
 from local_alphaevolve import patching
+
+
+@dataclasses.dataclass(frozen=True)
+class RoutingContext:
+    """Runtime search state passed to adaptive LLM routers before generation.
+
+    Attributes:
+      iteration: One-based evolutionary iteration index.
+      stagnant_iterations: Consecutive iterations without a new global best.
+      recent_failure_streak: Consecutive iterations ending in an error or
+        failed evaluation.
+      island_id: Zero-based island index targeted by the current step.
+    """
+
+    iteration: int = 0
+    stagnant_iterations: int = 0
+    recent_failure_streak: int = 0
+    island_id: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        """Serializes this routing context into a JSON-safe dictionary.
+
+        Returns:
+          Dictionary containing integer routing fields.
+        """
+        return {
+            "iteration": int(self.iteration),
+            "stagnant_iterations": int(self.stagnant_iterations),
+            "recent_failure_streak": int(self.recent_failure_streak),
+            "island_id": int(self.island_id),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> "RoutingContext":
+        """Reconstructs a RoutingContext from a serialized mapping.
+
+        Args:
+          data: Mapping previously returned by ``to_dict()``.
+
+        Returns:
+          Restored ``RoutingContext`` instance.
+        """
+        return cls(
+            iteration=int(data.get("iteration", 0)),
+            stagnant_iterations=int(data.get("stagnant_iterations", 0)),
+            recent_failure_streak=int(data.get("recent_failure_streak", 0)),
+            island_id=int(data.get("island_id", 0)),
+        )
+
 
 PURE_MUTATOR_SYSTEM_PROMPT = (
     "You are a pure stateless code mutator inside an automated evolutionary "
@@ -187,6 +237,17 @@ class LLMEngine(abc.ABC):
           exceptions.RateLimitError: If rate limits persist across retries.
           exceptions.LLMBackendError: If the backend fails unrecoverably.
         """
+
+    def set_routing_context(
+        self,
+        context: RoutingContext | None,
+    ) -> None:
+        """Supplies search-state context before the next ``generate()`` call.
+
+        Args:
+          context: Current iteration and stagnation context, or None to reset.
+        """
+        del context  # Unused in stateless single engines.
 
     def record_outcome(self, engine_name: str, reward: float) -> None:
         """Records an evaluation reward for adaptive engine selection.

@@ -28,7 +28,10 @@ import yaml
 from local_alphaevolve import exceptions
 
 _VALID_EVALUATOR_MODES = frozenset({"auto", "function", "cli"})
-_VALID_ENSEMBLE_STRATEGIES = frozenset({"weighted", "ucb1"})
+_VALID_ENSEMBLE_STRATEGIES = frozenset(
+    {"weighted", "ucb1", "discounted_ucb", "tiered"}
+)
+_VALID_LLM_TIERS = frozenset({"fast", "medium", "frontier"})
 
 
 def _parse_str_list(raw: Any, field_name: str) -> list[str]:
@@ -117,8 +120,10 @@ def _validate_backend_numbers(
     timeout: int,
     weight: float,
     max_retries: int,
+    tier: str,
+    cost_weight: float,
 ) -> None:
-    """Validates numeric constraints on LLMBackendConfig fields."""
+    """Validates numeric and tier constraints on LLMBackendConfig fields."""
     if timeout <= 0:
         raise exceptions.ConfigError(
             f"llm.timeout_seconds must be positive: {timeout=}"
@@ -130,6 +135,63 @@ def _validate_backend_numbers(
     if max_retries < 0:
         raise exceptions.ConfigError(
             f"llm.max_retries must be non-negative: {max_retries=}"
+        )
+    if tier not in _VALID_LLM_TIERS:
+        raise exceptions.ConfigError(
+            f"llm.tier must be one of {sorted(_VALID_LLM_TIERS)}, got {tier!r}."
+        )
+    if cost_weight <= 0.0:
+        raise exceptions.ConfigError(
+            f"llm.cost_weight must be > 0.0: {cost_weight=}"
+        )
+
+
+def _validate_evolution_settings(
+    max_iterations: int | None,
+    max_workers: int,
+    strategy: str,
+    max_wall_time_seconds: float | None,
+    max_stagnant_iterations: int | None,
+    ucb_discount: float,
+    stagnation_escalation_steps: int,
+    frontier_cadence: int,
+) -> None:
+    """Validates budget and routing constraints on EvolutionConfig fields."""
+    if max_iterations is not None and max_iterations < 0:
+        raise exceptions.ConfigError(
+            f"evolution.max_iterations must be >= 0: {max_iterations=}"
+        )
+    if max_workers < 1:
+        raise exceptions.ConfigError(
+            f"evolution.max_workers must be >= 1: {max_workers=}"
+        )
+    if strategy not in _VALID_ENSEMBLE_STRATEGIES:
+        raise exceptions.ConfigError(
+            f"evolution.ensemble_strategy must be one of "
+            f"{sorted(_VALID_ENSEMBLE_STRATEGIES)}, got {strategy!r}."
+        )
+    if max_wall_time_seconds is not None and max_wall_time_seconds <= 0.0:
+        raise exceptions.ConfigError(
+            "evolution.max_wall_time_seconds must be > 0.0: "
+            f"{max_wall_time_seconds=}"
+        )
+    if max_stagnant_iterations is not None and max_stagnant_iterations < 1:
+        raise exceptions.ConfigError(
+            "evolution.max_stagnant_iterations must be >= 1: "
+            f"{max_stagnant_iterations=}"
+        )
+    if not (0.0 < ucb_discount <= 1.0):
+        raise exceptions.ConfigError(
+            f"evolution.ucb_discount must be in (0.0, 1.0]: {ucb_discount=}"
+        )
+    if stagnation_escalation_steps < 1:
+        raise exceptions.ConfigError(
+            "evolution.stagnation_escalation_steps must be >= 1: "
+            f"{stagnation_escalation_steps=}"
+        )
+    if frontier_cadence < 0:
+        raise exceptions.ConfigError(
+            f"evolution.frontier_cadence must be >= 0: {frontier_cadence=}"
         )
 
 
@@ -159,6 +221,11 @@ def _require_non_empty_str(data: Mapping[str, Any], field_name: str) -> str:
             f"Task configuration requires a non-empty string {field_name!r}."
         )
     return value
+
+
+def _optional_str_list(raw: Any, field_name: str) -> list[str] | None:
+    """Validates an optional string list, preserving None."""
+    return None if raw is None else _parse_str_list(raw, field_name)
 
 
 def _optional_str(value: Any) -> str | None:
@@ -200,6 +267,10 @@ class LLMBackendConfig:
         pure-mutator system instructions for supported backends.
       isolate_harness: Whether CLI backends strip parent-agent nesting env
         vars and disable tools, MCP servers, and project instructions.
+      tier: Cost/capability tier (``"fast"``, ``"medium"``, or ``"frontier"``)
+        used by tiered routing strategies.
+      cost_weight: Relative positive call cost weight used by cost-aware
+        bandit routing (``> 0.0``).
     """
 
     backend: str = "agy"
@@ -220,6 +291,8 @@ class LLMBackendConfig:
     mock_responses: list[str] = dataclasses.field(default_factory=list)
     system_prompt: str | None = None
     isolate_harness: bool = True
+    tier: str = "medium"
+    cost_weight: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this backend configuration to a JSON-safe dictionary.
@@ -250,6 +323,8 @@ class LLMBackendConfig:
             "mock_responses": list(self.mock_responses),
             "system_prompt": self.system_prompt,
             "isolate_harness": bool(self.isolate_harness),
+            "tier": self.tier,
+            "cost_weight": float(self.cost_weight),
         }
 
     @classmethod
@@ -265,16 +340,14 @@ class LLMBackendConfig:
         Raises:
           ConfigError: If field types or numeric constraints are invalid.
         """
-        template_raw = data.get("command_template")
-        command_template = (
-            None
-            if template_raw is None
-            else _parse_str_list(template_raw, "command_template")
-        )
         timeout = int(data.get("timeout_seconds", 120))
         weight = float(data.get("weight", 1.0))
         max_retries = int(data.get("max_retries", 3))
-        _validate_backend_numbers(timeout, weight, max_retries)
+        tier = str(data.get("tier", "medium"))
+        cost_weight = float(data.get("cost_weight", 1.0))
+        _validate_backend_numbers(
+            timeout, weight, max_retries, tier, cost_weight
+        )
         return cls(
             backend=str(data.get("backend", "agy")),
             name=str(data.get("name", "")),
@@ -284,7 +357,9 @@ class LLMBackendConfig:
             timeout_seconds=timeout,
             use_json_schema=bool(data.get("use_json_schema", False)),
             extra_args=_parse_str_list(data.get("extra_args"), "extra_args"),
-            command_template=command_template,
+            command_template=_optional_str_list(
+                data.get("command_template"), "command_template"
+            ),
             api_base=_optional_str(data.get("api_base")),
             api_key_env=str(data.get("api_key_env", "OPENAI_API_KEY")),
             weight=weight,
@@ -300,6 +375,8 @@ class LLMBackendConfig:
             ),
             system_prompt=_optional_str(data.get("system_prompt")),
             isolate_harness=bool(data.get("isolate_harness", True)),
+            tier=tier,
+            cost_weight=cost_weight,
         )
 
 
@@ -471,22 +548,38 @@ class EvolutionConfig:
     """Top-level evolutionary loop hyperparameters.
 
     Attributes:
-      max_iterations: Total number of mutation iterations to execute.
+      max_iterations: Total mutation iterations to execute, or None for no
+        fixed iteration cap.
       max_workers: Number of concurrent evaluation workers.
       seed: Master pseudorandom seed for reproducible runs.
       evolve_entire_file: Whether the full source file is mutable rather than
         only ``# EVOLVE-BLOCK-START`` / ``# EVOLVE-BLOCK-END`` regions.
-      ensemble_strategy: Backend selection policy (``"weighted"`` or
-        ``"ucb1"``).
-      ucb_exploration: Exploration constant for UCB1 bandit selection.
+      ensemble_strategy: Backend selection policy (``"weighted"``, ``"ucb1"``,
+        ``"discounted_ucb"``, or ``"tiered"``).
+      ucb_exploration: Exploration constant for UCB bandit selection.
+      max_wall_time_seconds: Optional wall-clock runtime budget in seconds.
+      target_score: Optional score threshold for early stopping once reached.
+      max_stagnant_iterations: Optional limit on consecutive iterations without
+        a new global best before stopping early.
+      ucb_discount: Discount factor in ``(0.0, 1.0]`` for ``discounted_ucb``.
+      stagnation_escalation_steps: Consecutive stagnant iterations before
+        escalating tiers in ``tiered`` routing.
+      frontier_cadence: Periodic interval for frontier-tier calls in ``tiered``
+        routing (``0`` disables periodic frontier calls).
     """
 
-    max_iterations: int = 50
+    max_iterations: int | None = 50
     max_workers: int = 1
     seed: int = 42
     evolve_entire_file: bool = False
     ensemble_strategy: str = "weighted"
     ucb_exploration: float = 1.4
+    max_wall_time_seconds: float | None = None
+    target_score: float | None = None
+    max_stagnant_iterations: int | None = None
+    ucb_discount: float = 0.9
+    stagnation_escalation_steps: int = 4
+    frontier_cadence: int = 10
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this evolution configuration to a JSON-safe dictionary.
@@ -495,12 +588,34 @@ class EvolutionConfig:
           Dictionary representation of the evolution configuration.
         """
         return {
-            "max_iterations": int(self.max_iterations),
+            "max_iterations": (
+                None
+                if self.max_iterations is None
+                else int(self.max_iterations)
+            ),
             "max_workers": int(self.max_workers),
             "seed": int(self.seed),
             "evolve_entire_file": bool(self.evolve_entire_file),
             "ensemble_strategy": self.ensemble_strategy,
             "ucb_exploration": float(self.ucb_exploration),
+            "max_wall_time_seconds": (
+                None
+                if self.max_wall_time_seconds is None
+                else float(self.max_wall_time_seconds)
+            ),
+            "target_score": (
+                None if self.target_score is None else float(self.target_score)
+            ),
+            "max_stagnant_iterations": (
+                None
+                if self.max_stagnant_iterations is None
+                else int(self.max_stagnant_iterations)
+            ),
+            "ucb_discount": float(self.ucb_discount),
+            "stagnation_escalation_steps": int(
+                self.stagnation_escalation_steps
+            ),
+            "frontier_cadence": int(self.frontier_cadence),
         }
 
     @classmethod
@@ -514,24 +629,33 @@ class EvolutionConfig:
           Validated :class:`EvolutionConfig` instance.
 
         Raises:
-          ConfigError: If worker count, iteration count, or strategy is invalid.
+          ConfigError: If budget, worker, or routing settings are invalid.
         """
-        max_iterations = int(data.get("max_iterations", 50))
+        raw_max_iter = (
+            data["max_iterations"] if "max_iterations" in data else 50
+        )
+        max_iterations = None if raw_max_iter is None else int(raw_max_iter)
         max_workers = int(data.get("max_workers", 1))
         strategy = str(data.get("ensemble_strategy", "weighted"))
-        if max_iterations < 0:
-            raise exceptions.ConfigError(
-                f"evolution.max_iterations must be >= 0: {max_iterations=}"
-            )
-        if max_workers < 1:
-            raise exceptions.ConfigError(
-                f"evolution.max_workers must be >= 1: {max_workers=}"
-            )
-        if strategy not in _VALID_ENSEMBLE_STRATEGIES:
-            raise exceptions.ConfigError(
-                f"evolution.ensemble_strategy must be one of "
-                f"{sorted(_VALID_ENSEMBLE_STRATEGIES)}, got {strategy!r}."
-            )
+        raw_wall = data.get("max_wall_time_seconds")
+        max_wall = None if raw_wall is None else float(raw_wall)
+        raw_target = data.get("target_score")
+        target_score = None if raw_target is None else float(raw_target)
+        raw_stagnant = data.get("max_stagnant_iterations")
+        max_stagnant = None if raw_stagnant is None else int(raw_stagnant)
+        ucb_discount = float(data.get("ucb_discount", 0.9))
+        escalation_steps = int(data.get("stagnation_escalation_steps", 4))
+        frontier_cadence = int(data.get("frontier_cadence", 10))
+        _validate_evolution_settings(
+            max_iterations=max_iterations,
+            max_workers=max_workers,
+            strategy=strategy,
+            max_wall_time_seconds=max_wall,
+            max_stagnant_iterations=max_stagnant,
+            ucb_discount=ucb_discount,
+            stagnation_escalation_steps=escalation_steps,
+            frontier_cadence=frontier_cadence,
+        )
         return cls(
             max_iterations=max_iterations,
             max_workers=max_workers,
@@ -539,6 +663,12 @@ class EvolutionConfig:
             evolve_entire_file=bool(data.get("evolve_entire_file", False)),
             ensemble_strategy=strategy,
             ucb_exploration=float(data.get("ucb_exploration", 1.4)),
+            max_wall_time_seconds=max_wall,
+            target_score=target_score,
+            max_stagnant_iterations=max_stagnant,
+            ucb_discount=ucb_discount,
+            stagnation_escalation_steps=escalation_steps,
+            frontier_cadence=frontier_cadence,
         )
 
 

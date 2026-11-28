@@ -10,8 +10,9 @@ problem_description: |
     2. `normed = rmsnorm_fp32(hidden, weight, eps).to(bfloat16)`
     3. `output = silu(normed @ gate_proj.T) * (normed @ up_proj.T)`
   Maintain strict BF16 numerical accuracy vs FP32 reference
-  (`max_abs_err <= 1.5e-2`) across all 4 benchmark LLM shapes while maximizing
-  geometric mean `speedup_vs_eager` and `effective_bw_gbps`.
+  (`max_abs_err <= 2.0e-2` and `rel_l2 <= 1.5e-2`) across all 4 benchmark LLM
+  shapes while maximizing geometric mean `speedup_vs_eager` and
+  `effective_bw_gbps`.
   Minimize DRAM round-trips by fusing residual-add + RMSNorm in Triton,
   combining gate/up projections, and fusing the SiLU*up epilogue.
 

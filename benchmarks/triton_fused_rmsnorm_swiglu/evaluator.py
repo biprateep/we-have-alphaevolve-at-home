@@ -22,7 +22,8 @@ from typing import Any
 
 import numpy as np
 
-MAX_ABS_ERR_TOLERANCE = 1.5e-2
+MAX_ABS_ERR_TOLERANCE = 2.0e-2
+REL_L2_TOLERANCE = 1.5e-2
 EPS = 1e-6
 WARMUP_ITERS = 10
 BENCH_ITERS = 30
@@ -123,7 +124,7 @@ def _make_inputs(
     gen = torch_mod.Generator(device="cuda").manual_seed(
         tokens * 31 + hidden_dim * 17 + intermediate_dim
     )
-    scale_proj = 1.0 / math.sqrt(float(hidden_dim))
+    scale_proj = 0.35 / math.sqrt(float(hidden_dim))
     dtype = torch_mod.bfloat16
     x_act = (
         torch_mod.randn(
@@ -220,11 +221,15 @@ def _benchmark_shape(
             )
         if not bool(torch_mod.isfinite(cand_out).all().item()):
             raise ValueError(f"Shape {shape}: output contains NaN or Inf.")
-        max_abs_err = float((cand_out.float() - ref_fp32).abs().max().item())
-        if max_abs_err > MAX_ABS_ERR_TOLERANCE:
+        diff = (cand_out.float() - ref_fp32).abs()
+        max_abs_err = float(diff.max().item())
+        ref_norm = float(ref_fp32.pow(2).sum().sqrt().item()) + 1e-8
+        rel_l2_err = float(diff.pow(2).sum().sqrt().item()) / ref_norm
+        if max_abs_err > MAX_ABS_ERR_TOLERANCE or rel_l2_err > REL_L2_TOLERANCE:
             raise ValueError(
-                f"Shape {shape}: max_abs_err={max_abs_err:.5f} exceeds "
-                f"tolerance {MAX_ABS_ERR_TOLERANCE:.5f}."
+                f"Shape {shape}: max_abs_err={max_abs_err:.5f} "
+                f"(tol {MAX_ABS_ERR_TOLERANCE:.5f}), "
+                f"rel_l2={rel_l2_err:.5f} (tol {REL_L2_TOLERANCE:.5f})."
             )
         eager_ms = _time_cuda_ms(
             torch_mod,

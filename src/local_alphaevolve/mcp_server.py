@@ -28,6 +28,7 @@ dictionaries so coding agents and tests can invoke them directly.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import copy
 import importlib
 import json
 import math
@@ -35,6 +36,7 @@ import os
 import pathlib
 import shutil
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -53,7 +55,49 @@ from local_alphaevolve import storage
 _CLI_BACKENDS = ("agy", "claude", "codex")
 _ALL_BACKENDS = ("agy", "claude", "codex", "openai", "mock")
 _VALID_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+_VALID_ENSEMBLE_STRATEGIES = frozenset(
+    {"weighted", "ucb1", "discounted_ucb", "tiered"}
+)
 _DIAGNOSTICS_EXCERPT_CHARS = 400
+_SLOW_EVAL_THRESHOLD_SECONDS = 5.0
+_QUESTION_ORDER: tuple[str, ...] = (
+    "backend_mode",
+    "routing_and_effort",
+    "schema_and_isolation",
+    "stopping_budget",
+    "search_and_concurrency",
+    "early_stop_guardrails",
+)
+_HARNESS_RENDERING_HINTS: dict[str, dict[str, str]] = {
+    "antigravity": {
+        "tool": "ask_question",
+        "notes": (
+            "Ask Round 1 then Round 2 (3 questions per round) with "
+            "(Recommended) first; accept Other for custom overrides."
+        ),
+    },
+    "claude": {
+        "tool": "AskUserQuestion",
+        "notes": (
+            "Ask Round 1 then Round 2; map each question's options directly "
+            "and pass custom text to configure_task overrides."
+        ),
+    },
+    "codex": {
+        "tool": "request_user_input",
+        "notes": (
+            "Ask Round 1 then Round 2 with (Recommended) first; forward "
+            "custom answers to configure_task overrides."
+        ),
+    },
+    "fallback": {
+        "tool": "markdown_list",
+        "notes": (
+            "Render numbered multiple-choice options with (Recommended) first "
+            "and accept custom key=value overrides."
+        ),
+    },
+}
 
 
 def _sanitize_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
@@ -157,15 +201,62 @@ def _apply_llm_overrides(
         task_config.llm.mock_responses = list(mock_responses)
 
 
+def _apply_budget_overrides(
+    evolution_cfg: config.EvolutionConfig,
+    *,
+    max_wall_time_seconds: float | None = None,
+    target_score: float | None = None,
+    max_stagnant_iterations: int | None = None,
+    ensemble_strategy: str | None = None,
+) -> None:
+    """Applies flexible budget and routing overrides to ``EvolutionConfig``."""
+    if max_wall_time_seconds is not None:
+        if (
+            not math.isfinite(max_wall_time_seconds)
+            or max_wall_time_seconds <= 0.0
+        ):
+            raise exceptions.ConfigError(
+                "max_wall_time_seconds must be a finite positive number: "
+                f"{max_wall_time_seconds=}"
+            )
+        evolution_cfg.max_wall_time_seconds = float(max_wall_time_seconds)
+    if target_score is not None:
+        if not math.isfinite(target_score):
+            raise exceptions.ConfigError(
+                f"target_score must be finite: {target_score=}"
+            )
+        evolution_cfg.target_score = float(target_score)
+    if max_stagnant_iterations is not None:
+        if max_stagnant_iterations < 1:
+            raise exceptions.ConfigError(
+                "max_stagnant_iterations must be at least 1: "
+                f"{max_stagnant_iterations=}"
+            )
+        evolution_cfg.max_stagnant_iterations = max_stagnant_iterations
+    if ensemble_strategy is not None:
+        if ensemble_strategy not in _VALID_ENSEMBLE_STRATEGIES:
+            strategies = ", ".join(sorted(_VALID_ENSEMBLE_STRATEGIES))
+            raise exceptions.ConfigError(
+                f"Unsupported ensemble_strategy {ensemble_strategy!r}; "
+                f"expected one of {strategies}."
+            )
+        evolution_cfg.ensemble_strategy = ensemble_strategy
+
+
 def _apply_evolution_overrides(
     task_config: config.TaskConfig,
     *,
     workers: int | None = None,
     seed: int | None = None,
     iterations: int | None = None,
+    unlimited: bool = False,
+    max_wall_time_seconds: float | None = None,
+    target_score: float | None = None,
+    max_stagnant_iterations: int | None = None,
+    ensemble_strategy: str | None = None,
     is_resume: bool = False,
 ) -> None:
-    """Applies optional search loop overrides onto ``task_config``."""
+    """Applies optional search loop and budget overrides to ``task_config``."""
     if workers is not None:
         if workers < 1:
             raise exceptions.ConfigError(
@@ -174,12 +265,21 @@ def _apply_evolution_overrides(
         task_config.evolution.max_workers = workers
     if seed is not None and not is_resume:
         task_config.evolution.seed = seed
-    if iterations is not None and not is_resume:
+    if unlimited and not is_resume:
+        task_config.evolution.max_iterations = None
+    elif iterations is not None and not is_resume:
         if iterations < 0:
             raise exceptions.ConfigError(
                 f"iterations must be non-negative: {iterations=}"
             )
         task_config.evolution.max_iterations = iterations
+    _apply_budget_overrides(
+        task_config.evolution,
+        max_wall_time_seconds=max_wall_time_seconds,
+        target_score=target_score,
+        max_stagnant_iterations=max_stagnant_iterations,
+        ensemble_strategy=ensemble_strategy,
+    )
 
 
 def _summarize_candidate(
@@ -748,6 +848,11 @@ def run_evolution(
     use_json_schema: bool | None = None,
     api_base: str | None = None,
     mock_responses: Sequence[str] | None = None,
+    unlimited: bool = False,
+    max_wall_time_seconds: float | None = None,
+    target_score: float | None = None,
+    max_stagnant_iterations: int | None = None,
+    ensemble_strategy: str | None = None,
 ) -> dict[str, Any]:
     """Runs an evolutionary search for a task directory and persists artifacts.
 
@@ -765,6 +870,13 @@ def run_evolution(
       use_json_schema: Optional flag requesting structured JSON output.
       api_base: Optional base URL for the ``openai`` HTTP backend.
       mock_responses: Optional sequence of scripted responses for ``mock`` runs.
+      unlimited: If True, removes the fixed iteration cap (``max_iterations``
+        becomes None) so wall-time, target-score, or stagnation bounds apply.
+      max_wall_time_seconds: Optional cumulative wall-clock budget in seconds.
+      target_score: Optional score threshold for early stopping.
+      max_stagnant_iterations: Optional consecutive non-improving iteration cap.
+      ensemble_strategy: Optional routing strategy (``weighted``, ``ucb1``,
+        ``discounted_ucb``, or ``tiered``).
 
     Returns:
       Dictionary containing ``ok``, run summary, ``best_program_path``,
@@ -787,6 +899,11 @@ def run_evolution(
             workers=workers,
             seed=seed,
             iterations=iterations,
+            unlimited=unlimited,
+            max_wall_time_seconds=max_wall_time_seconds,
+            target_score=target_score,
+            max_stagnant_iterations=max_stagnant_iterations,
+            ensemble_strategy=ensemble_strategy,
             is_resume=False,
         )
         run_path = (
@@ -813,6 +930,10 @@ def resume_evolution(
     workers: int | None = None,
     use_json_schema: bool | None = None,
     api_base: str | None = None,
+    max_wall_time_seconds: float | None = None,
+    target_score: float | None = None,
+    max_stagnant_iterations: int | None = None,
+    ensemble_strategy: str | None = None,
 ) -> dict[str, Any]:
     """Resumes an existing evolution run from its saved atomic checkpoint.
 
@@ -827,6 +948,10 @@ def resume_evolution(
       workers: Optional parallel worker count override.
       use_json_schema: Optional flag requesting structured JSON output.
       api_base: Optional base URL for the ``openai`` HTTP backend.
+      max_wall_time_seconds: Optional cumulative wall-clock budget in seconds.
+      target_score: Optional score threshold for early stopping.
+      max_stagnant_iterations: Optional consecutive non-improving iteration cap.
+      ensemble_strategy: Optional routing strategy override.
 
     Returns:
       Dictionary containing ``ok``, updated run summary, ``best_program_path``,
@@ -851,6 +976,10 @@ def resume_evolution(
         _apply_evolution_overrides(
             task_config,
             workers=workers,
+            max_wall_time_seconds=max_wall_time_seconds,
+            target_score=target_score,
+            max_stagnant_iterations=max_stagnant_iterations,
+            ensemble_strategy=ensemble_strategy,
             is_resume=True,
         )
         evo_controller = controller.EvolutionController.resume(
@@ -862,6 +991,33 @@ def resume_evolution(
     except (exceptions.LocalAlphaEvolveError, ValueError) as error:
         return _sanitize_payload({"ok": False, "error": str(error)})
     return _build_evolution_response(evo_controller, run_path)
+
+
+def _extract_checkpoint_progress(
+    checkpoint: Mapping[str, Any] | None,
+    traces: Sequence[models.TraceRecord],
+) -> dict[str, Any]:
+    """Extracts iteration, budget, and outcome progress from run metadata."""
+    if checkpoint is None:
+        completed = max(record.iteration for record in traces) if traces else 0
+        return {
+            "completed_iterations": completed,
+            "stop_reason": None,
+            "stagnant_iterations": 0,
+            "elapsed_wall_time_seconds": 0.0,
+            "stats": {},
+        }
+    return {
+        "completed_iterations": max(
+            0, int(checkpoint.get("next_iteration", 1)) - 1
+        ),
+        "stop_reason": checkpoint.get("stop_reason"),
+        "stagnant_iterations": int(checkpoint.get("stagnant_iterations", 0)),
+        "elapsed_wall_time_seconds": float(
+            checkpoint.get("elapsed_wall_time_seconds", 0.0)
+        ),
+        "stats": dict(checkpoint.get("stats", {})),
+    }
 
 
 def inspect_run(
@@ -891,12 +1047,7 @@ def inspect_run(
     except (exceptions.LocalAlphaEvolveError, json.JSONDecodeError) as error:
         return _sanitize_payload({"ok": False, "error": str(error)})
 
-    completed = (
-        max(0, int(checkpoint.get("next_iteration", 1)) - 1)
-        if checkpoint is not None
-        else (max(record.iteration for record in traces) if traces else 0)
-    )
-    stats = dict(checkpoint.get("stats", {})) if checkpoint is not None else {}
+    progress = _extract_checkpoint_progress(checkpoint, traces)
     archive_summary = _summarize_archive_state(
         _restore_archive(checkpoint, task_config),
         top_k=top_k,
@@ -907,14 +1058,13 @@ def inspect_run(
             "ok": True,
             "task_name": task_config.name,
             "run_dir": str(run_path),
-            "completed_iterations": completed,
             "max_iterations": task_config.evolution.max_iterations,
             "best_program_path": str(best_path) if best_path.exists() else None,
-            "stats": stats,
             "recent_errors": _extract_recent_errors(
                 traces,
                 limit=max(0, max_recent_errors),
             ),
+            **progress,
             **archive_summary,
         }
     )
@@ -955,11 +1105,809 @@ def get_best_program(run_dir: str) -> dict[str, Any]:
     )
 
 
+def _atomic_write_text(target_path: pathlib.Path, content: str) -> None:
+    """Atomically writes UTF-8 text to ``target_path`` via temp file rename."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: pathlib.Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = pathlib.Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except OSError:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _make_option(
+    option_id: str,
+    label: str,
+    description: str,
+    config_patch: Mapping[str, Any],
+    *,
+    recommended: bool = False,
+) -> dict[str, Any]:
+    """Builds a single harness-neutral questionnaire option dictionary."""
+    prefix = "(Recommended) "
+    full_label = (
+        label
+        if not recommended or label.startswith(prefix)
+        else f"{prefix}{label}"
+    )
+    return {
+        "id": option_id,
+        "label": full_label,
+        "description": description,
+        "recommended": recommended,
+        "config_patch": copy.deepcopy(dict(config_patch)),
+    }
+
+
+def _make_ensemble_arm(
+    backend: str,
+    tier: str,
+    effort: str,
+    weight: float,
+    cost_weight: float,
+) -> dict[str, Any]:
+    """Constructs one isolated LLM ensemble arm dictionary."""
+    return {
+        "backend": backend,
+        "name": f"{backend}_{tier}",
+        "effort": effort,
+        "tier": tier,
+        "weight": weight,
+        "cost_weight": cost_weight,
+        "isolate_harness": True,
+    }
+
+
+def _build_cross_cli_ensemble(
+    available_cli: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Constructs a fast/medium/frontier ensemble across installed CLIs."""
+    if len(available_cli) >= 3:
+        return [
+            _make_ensemble_arm(available_cli[0], "fast", "low", 0.5, 0.5),
+            _make_ensemble_arm(available_cli[1], "medium", "medium", 0.3, 1.0),
+            _make_ensemble_arm(available_cli[2], "frontier", "high", 0.2, 2.0),
+        ]
+    first, second = available_cli[0], available_cli[1]
+    return [
+        _make_ensemble_arm(first, "fast", "low", 0.55, 0.5),
+        _make_ensemble_arm(second, "medium", "medium", 0.3, 1.0),
+        _make_ensemble_arm(first, "frontier", "high", 0.15, 2.0),
+    ]
+
+
+def _make_single_cli_option(
+    cli_name: str,
+    *,
+    recommended: bool,
+) -> dict[str, Any]:
+    """Builds a single-CLI ``backend_mode`` option."""
+    effort = "low" if cli_name == "agy" else "medium"
+    return _make_option(
+        f"single_{cli_name}",
+        f"Single CLI: {cli_name}",
+        f"Run all mutations through the installed {cli_name} CLI "
+        f"(default effort: {effort}).",
+        {
+            "llm": {
+                "backend": cli_name,
+                "effort": effort,
+                "isolate_harness": True,
+            },
+            "llm_ensemble": [],
+        },
+        recommended=recommended,
+    )
+
+
+def _make_local_openai_option(*, recommended: bool) -> dict[str, Any]:
+    """Builds the local OpenAI-compatible ``backend_mode`` option."""
+    return _make_option(
+        "local_openai",
+        "Local OpenAI-compatible (vLLM/Ollama)",
+        "Connect to a local HTTP endpoint via llm.api_base.",
+        {
+            "llm": {
+                "backend": "openai",
+                "api_base": "http://localhost:8000/v1",
+                "isolate_harness": True,
+            },
+            "llm_ensemble": [],
+        },
+        recommended=recommended,
+    )
+
+
+def _build_backend_mode_options(
+    available_cli: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Builds Round 1 ``backend_mode`` options from detected CLIs."""
+    options: list[dict[str, Any]] = []
+    if len(available_cli) >= 2:
+        joined = " + ".join(available_cli)
+        options.append(
+            _make_option(
+                "cross_cli_ensemble",
+                f"Cross-CLI Tiered Ensemble ({joined})",
+                "Combines installed CLIs across fast, medium, and frontier "
+                "tiers for diverse mutations.",
+                {
+                    "llm": {
+                        "backend": available_cli[0],
+                        "effort": "low",
+                        "isolate_harness": True,
+                    },
+                    "llm_ensemble": _build_cross_cli_ensemble(available_cli),
+                },
+                recommended=True,
+            )
+        )
+    for cli_name in available_cli:
+        options.append(
+            _make_single_cli_option(
+                cli_name, recommended=(len(available_cli) == 1)
+            )
+        )
+    options.append(_make_local_openai_option(recommended=(not available_cli)))
+    return options
+
+
+def _build_single_effort_options(
+    balanced_effort: str,
+    *,
+    recommend_balanced: bool,
+) -> list[dict[str, Any]]:
+    """Builds single-backend effort presets for ``routing_and_effort``."""
+    return [
+        _make_option(
+            "single_balanced",
+            f"Single-backend Balanced (effort: {balanced_effort})",
+            "Balanced reasoning effort (low for fast agy, medium for "
+            "claude/codex).",
+            {
+                "llm": {"effort": balanced_effort},
+                "evolution": {"ensemble_strategy": "weighted"},
+            },
+            recommended=recommend_balanced,
+        ),
+        _make_option(
+            "single_fast",
+            "Single-backend Fast (effort: low)",
+            "Fastest iteration turnaround with low reasoning effort.",
+            {
+                "llm": {"effort": "low"},
+                "evolution": {"ensemble_strategy": "weighted"},
+            },
+        ),
+        _make_option(
+            "single_deep",
+            "Single-backend Deep (effort: high)",
+            "Higher reasoning effort per call for hard algorithmic jumps.",
+            {
+                "llm": {"effort": "high"},
+                "evolution": {"ensemble_strategy": "weighted"},
+            },
+        ),
+    ]
+
+
+def _build_routing_options(
+    available_cli: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Builds Round 1 ``routing_and_effort`` options."""
+    has_ensemble = len(available_cli) >= 2
+    balanced_effort = "low" if list(available_cli) == ["agy"] else "medium"
+    options = [
+        _make_option(
+            "tiered_escalation",
+            "Tiered auto-escalation (fast -> medium -> frontier)",
+            "Starts fast and escalates on stagnation or failure streaks, "
+            "with periodic frontier checks.",
+            {
+                "evolution": {
+                    "ensemble_strategy": "tiered",
+                    "stagnation_escalation_steps": 4,
+                    "frontier_cadence": 10,
+                }
+            },
+            recommended=has_ensemble,
+        ),
+        _make_option(
+            "discounted_ucb",
+            "Discounted cost-aware UCB (discounted_ucb)",
+            "Non-stationary bandit weighting reward per sqrt(cost_weight).",
+            {
+                "evolution": {
+                    "ensemble_strategy": "discounted_ucb",
+                    "ucb_discount": 0.9,
+                }
+            },
+        ),
+        *_build_single_effort_options(
+            balanced_effort, recommend_balanced=not has_ensemble
+        ),
+    ]
+    options.sort(key=lambda item: not item["recommended"])
+    return options
+
+
+def _build_schema_options() -> list[dict[str, Any]]:
+    """Builds Round 1 ``schema_and_isolation`` options."""
+    return [
+        _make_option(
+            "pure_api_diff",
+            "Pure-API isolation + SEARCH/REPLACE diffs",
+            "Strips parent harness env/tools (isolate_harness=true) with "
+            "flexible SEARCH/REPLACE blocks.",
+            {"llm": {"isolate_harness": True, "use_json_schema": False}},
+            recommended=True,
+        ),
+        _make_option(
+            "pure_api_json_schema",
+            "Pure-API isolation + strict JSON schema",
+            "Enforces structured JSON mutation output alongside full "
+            "harness isolation.",
+            {"llm": {"isolate_harness": True, "use_json_schema": True}},
+        ),
+        _make_option(
+            "custom_model_endpoint",
+            "Custom model or endpoint (supply overrides)",
+            "Keeps pure-API isolation; pass llm.model or llm.api_base via "
+            "configure_task overrides.",
+            {"llm": {"isolate_harness": True}},
+        ),
+    ]
+
+
+def _build_round_one(available_cli: Sequence[str]) -> dict[str, Any]:
+    """Constructs Round 1 (Backend, Model/Effort & Routing) questionnaire."""
+    return {
+        "round": 1,
+        "id": "backend_routing",
+        "title": "Backend, Model/Effort & Routing",
+        "questions": [
+            {
+                "id": "backend_mode",
+                "question": "Which LLM backend or ensemble should mutate code?",
+                "options": _build_backend_mode_options(available_cli),
+            },
+            {
+                "id": "routing_and_effort",
+                "question": "Which routing strategy and reasoning effort?",
+                "options": _build_routing_options(available_cli),
+            },
+            {
+                "id": "schema_and_isolation",
+                "question": "Which output format and isolation mode?",
+                "options": _build_schema_options(),
+            },
+        ],
+    }
+
+
+def _make_budget_option(
+    option_id: str,
+    label: str,
+    description: str,
+    max_iterations: int | None,
+    max_wall_time_seconds: float | None,
+    *,
+    recommended: bool = False,
+) -> dict[str, Any]:
+    """Builds one ``stopping_budget`` questionnaire option."""
+    return _make_option(
+        option_id,
+        label,
+        description,
+        {
+            "evolution": {
+                "max_iterations": max_iterations,
+                "max_wall_time_seconds": max_wall_time_seconds,
+            }
+        },
+        recommended=recommended,
+    )
+
+
+def _balanced_budget_option(
+    seed_runtime_seconds: float | None,
+) -> dict[str, Any]:
+    """Builds the speed-adapted ``balanced`` stopping budget option."""
+    is_slow = (
+        seed_runtime_seconds is not None
+        and seed_runtime_seconds > _SLOW_EVAL_THRESHOLD_SECONDS
+    )
+    iters, mins = (15, 60) if is_slow else (30, 30)
+    desc = (
+        f"Adapted for slower evaluator ({seed_runtime_seconds:.1f}s/eval): "
+        f"{iters} iterations or {mins}m wall-time cap."
+        if is_slow and seed_runtime_seconds is not None
+        else "30 iterations with a 30m wall-time safety cap."
+    )
+    return _make_budget_option(
+        "balanced",
+        f"Balanced ({iters} iters + {mins}m cap)",
+        desc,
+        iters,
+        float(mins * 60),
+        recommended=True,
+    )
+
+
+def _build_budget_options(
+    seed_runtime_seconds: float | None,
+) -> list[dict[str, Any]]:
+    """Builds Round 2 ``stopping_budget`` options adapted to eval speed."""
+    return [
+        _balanced_budget_option(seed_runtime_seconds),
+        _make_budget_option(
+            "quick_smoke",
+            "Quick smoke (10 iters + 10m cap)",
+            "Fast diagnostic burst to check mutation quality and metrics.",
+            10,
+            600.0,
+        ),
+        _make_budget_option(
+            "overnight_wall_time",
+            "Overnight wall-time (unlimited iters + 2h cap)",
+            "Runs continuously up to 2 hours with atomic checkpointing.",
+            None,
+            7200.0,
+        ),
+        _make_budget_option(
+            "open_ended",
+            "Open-ended (stop on Ctrl-C / target score)",
+            "No iteration or wall-time cap; stop cleanly anytime with Ctrl-C.",
+            None,
+            None,
+        ),
+    ]
+
+
+def _build_search_options() -> list[dict[str, Any]]:
+    """Builds Round 2 ``search_and_concurrency`` options."""
+    return [
+        _make_option(
+            "balanced_islands",
+            "Balanced Islands (3 islands, 1 worker)",
+            "Subscription-friendly default preserving island diversity.",
+            {
+                "archive": {"num_islands": 3},
+                "evolution": {"max_workers": 1},
+            },
+            recommended=True,
+        ),
+        _make_option(
+            "parallel_islands",
+            "Parallel Islands (3 islands, 2 workers)",
+            "Runs 2 concurrent mutation/evaluation workers (great for 2 GPUs).",
+            {
+                "archive": {"num_islands": 3},
+                "evolution": {"max_workers": 2},
+            },
+        ),
+        _make_option(
+            "high_diversity_map_elites",
+            "High-diversity MAP-Elites (5 islands, 1 worker)",
+            "Broader exploration with 5 islands and higher softmax "
+            "temperature (0.25).",
+            {
+                "archive": {"num_islands": 5, "softmax_temperature": 0.25},
+                "evolution": {"max_workers": 1},
+            },
+        ),
+        _make_option(
+            "fast_greedy",
+            "Fast Greedy Hill-Climb (1 island, 1 worker)",
+            "Exploits the current elite aggressively (elite_sample_prob=0.8).",
+            {
+                "archive": {"num_islands": 1, "elite_sample_prob": 0.8},
+                "evolution": {"max_workers": 1},
+            },
+        ),
+    ]
+
+
+def _build_guardrail_options() -> list[dict[str, Any]]:
+    """Builds Round 2 ``early_stop_guardrails`` options."""
+    return [
+        _make_option(
+            "plateau_guard",
+            "Plateau guard (stop after 12 stagnant iters)",
+            "Stops cleanly after 12 consecutive non-improving iterations.",
+            {"evolution": {"max_stagnant_iterations": 12}},
+            recommended=True,
+        ),
+        _make_option(
+            "no_plateau_guard",
+            "No plateau guard (run full budget)",
+            "Never stops early on stagnation; uses full iteration/time budget.",
+            {"evolution": {"max_stagnant_iterations": None}},
+        ),
+        _make_option(
+            "target_score_stop",
+            "Target score early-stop (supply target_score override)",
+            "Stops as soon as best_score >= evolution.target_score.",
+            {"evolution": {"max_stagnant_iterations": None}},
+        ),
+    ]
+
+
+def _build_round_two(
+    seed_runtime_seconds: float | None,
+) -> dict[str, Any]:
+    """Constructs Round 2 (Budget, Search & Guardrails) questionnaire."""
+    return {
+        "round": 2,
+        "id": "budget_search",
+        "title": "AlphaEvolve Budget, Search & Guardrails",
+        "questions": [
+            {
+                "id": "stopping_budget",
+                "question": "What stopping budget should govern this run?",
+                "options": _build_budget_options(seed_runtime_seconds),
+            },
+            {
+                "id": "search_and_concurrency",
+                "question": "How should archive islands and workers be sized?",
+                "options": _build_search_options(),
+            },
+            {
+                "id": "early_stop_guardrails",
+                "question": "Which early-stop guardrail should apply?",
+                "options": _build_guardrail_options(),
+            },
+        ],
+    }
+
+
+def _resolve_config_yaml_path(
+    task_path: pathlib.Path,
+) -> tuple[pathlib.Path, pathlib.Path]:
+    """Returns ``(task_dir, config_yaml_path)`` for a task directory or YAML."""
+    resolved = task_path.expanduser().resolve()
+    if resolved.is_file():
+        return resolved.parent, resolved
+    return resolved, resolved / "config.yaml"
+
+
+def _relative_or_original_path(
+    raw_value: Any,
+    resolved_value: str,
+    task_dir: pathlib.Path,
+) -> str:
+    """Preserves relative task paths when serializing ``config.yaml``."""
+    if isinstance(raw_value, str) and raw_value.strip():
+        return raw_value
+    candidate = pathlib.Path(resolved_value)
+    try:
+        return str(candidate.resolve().relative_to(task_dir.resolve()))
+    except ValueError:
+        return resolved_value
+
+
+def _build_option_lookup(
+    questionnaire: Mapping[str, Any],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Maps question IDs to lookup tables keyed by option ID and labels."""
+    lookup: dict[str, dict[str, dict[str, Any]]] = {}
+    prefix = "(Recommended) "
+    for round_data in questionnaire.get("rounds", ()):
+        for question in round_data.get("questions", ()):
+            q_id = str(question["id"])
+            option_map: dict[str, dict[str, Any]] = {}
+            for option in question.get("options", ()):
+                option_map[str(option["id"])] = option
+                label = str(option["label"])
+                option_map[label] = option
+                if label.startswith(prefix):
+                    option_map[label[len(prefix) :]] = option
+            lookup[q_id] = option_map
+    return lookup
+
+
+def _deep_merge_mapping(
+    base: dict[str, Any],
+    patch: Mapping[str, Any],
+) -> None:
+    """Recursively merges ``patch`` into ``base`` in place."""
+    for key, value in patch.items():
+        if isinstance(value, Mapping) and isinstance(base.get(key), dict):
+            _deep_merge_mapping(base[key], value)
+        else:
+            base[key] = copy.deepcopy(value)
+
+
+def _apply_dotted_override(
+    target: dict[str, Any],
+    dotted_key: str,
+    value: Any,
+) -> None:
+    """Applies a dotted override path like ``evolution.target_score``."""
+    parts = [part.strip() for part in dotted_key.split(".")]
+    if not parts or any(not part for part in parts):
+        raise exceptions.ConfigError(f"Invalid override key {dotted_key!r}.")
+    cursor: dict[str, Any] = target
+    for segment in parts[:-1]:
+        if segment not in cursor or not isinstance(cursor[segment], dict):
+            raise exceptions.ConfigError(
+                f"Unknown config section {segment!r} in override "
+                f"{dotted_key!r}."
+            )
+        cursor = cursor[segment]
+    leaf = parts[-1]
+    if leaf not in cursor:
+        raise exceptions.ConfigError(f"Unknown config field {dotted_key!r}.")
+    if isinstance(value, Mapping) and isinstance(cursor[leaf], dict):
+        _deep_merge_mapping(cursor[leaf], value)
+    else:
+        cursor[leaf] = copy.deepcopy(value)
+
+
+def _apply_selections_and_overrides(
+    task_settings: dict[str, Any],
+    option_lookup: Mapping[str, Mapping[str, dict[str, Any]]],
+    selections: Mapping[str, str] | None,
+    overrides: Mapping[str, Any] | None,
+) -> dict[str, str]:
+    """Applies questionnaire selections and overrides onto ``task_settings``."""
+    applied: dict[str, str] = {}
+    if selections:
+        ordered_keys = [key for key in _QUESTION_ORDER if key in selections] + [
+            key for key in selections if key not in _QUESTION_ORDER
+        ]
+        for question_id in ordered_keys:
+            if question_id not in option_lookup:
+                raise exceptions.ConfigError(
+                    f"Unknown questionnaire question {question_id!r}."
+                )
+            chosen = str(selections[question_id])
+            option = option_lookup[question_id].get(chosen)
+            if option is None:
+                raise exceptions.ConfigError(
+                    f"Unknown option {chosen!r} for question {question_id!r}."
+                )
+            _deep_merge_mapping(task_settings, option["config_patch"])
+            applied[question_id] = str(option["id"])
+            if question_id == "schema_and_isolation":
+                llm_patch = option["config_patch"].get("llm", {})
+                for member in task_settings.get("llm_ensemble", ()):
+                    if isinstance(member, dict):
+                        member.update(llm_patch)
+    if overrides:
+        for key, value in overrides.items():
+            _apply_dotted_override(task_settings, str(key), value)
+    return applied
+
+
+def _validate_questionnaire_args(
+    round_number: int | None,
+    seed_runtime_seconds: float | None,
+) -> str | None:
+    """Validates optional arguments for ``get_launch_questionnaire``."""
+    if round_number is not None and round_number not in (1, 2):
+        return f"round_number must be 1, 2, or None: {round_number=}"
+    if seed_runtime_seconds is not None and (
+        not math.isfinite(seed_runtime_seconds) or seed_runtime_seconds < 0.0
+    ):
+        return (
+            "seed_runtime_seconds must be finite and non-negative: "
+            f"{seed_runtime_seconds=}"
+        )
+    return None
+
+
+def _load_serializable_task_settings(
+    task_path: pathlib.Path,
+    resolved_dir: pathlib.Path,
+    config_path: pathlib.Path,
+) -> dict[str, Any]:
+    """Loads task config as a YAML-ready mapping preserving relative paths."""
+    loaded = config.load_task_config(task_path)
+    raw_yaml = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    raw_map = raw_yaml if isinstance(raw_yaml, Mapping) else {}
+    task_settings = loaded.to_dict()
+    task_settings.pop("task_dir", None)
+    task_settings["seed_program_path"] = _relative_or_original_path(
+        raw_map.get("seed_program_path"),
+        loaded.seed_program_path,
+        resolved_dir,
+    )
+    raw_eval = raw_map.get("evaluator")
+    raw_eval_path = (
+        raw_eval.get("evaluator_path")
+        if isinstance(raw_eval, Mapping)
+        else None
+    )
+    task_settings["evaluator"]["evaluator_path"] = _relative_or_original_path(
+        raw_eval_path,
+        loaded.evaluator.evaluator_path,
+        resolved_dir,
+    )
+    return task_settings
+
+
+def _build_effective_summary(
+    validated: config.TaskConfig,
+    task_dir: pathlib.Path,
+) -> dict[str, Any]:
+    """Builds a compact human- and agent-readable launch summary."""
+    ensemble_members = [
+        {
+            "name": member.name or member.backend,
+            "backend": member.backend,
+            "model": member.model,
+            "effort": member.effort,
+            "tier": member.tier,
+            "weight": member.weight,
+            "cost_weight": member.cost_weight,
+        }
+        for member in validated.llm_ensemble
+    ]
+    return {
+        "task_name": validated.name,
+        "task_dir": str(task_dir),
+        "backend": validated.llm.backend,
+        "model": validated.llm.model,
+        "effort": validated.llm.effort,
+        "isolate_harness": validated.llm.isolate_harness,
+        "use_json_schema": validated.llm.use_json_schema,
+        "ensemble_size": len(ensemble_members),
+        "llm_ensemble": ensemble_members,
+        "ensemble_strategy": validated.evolution.ensemble_strategy,
+        "max_iterations": validated.evolution.max_iterations,
+        "max_wall_time_seconds": validated.evolution.max_wall_time_seconds,
+        "target_score": validated.evolution.target_score,
+        "max_stagnant_iterations": validated.evolution.max_stagnant_iterations,
+        "num_islands": validated.archive.num_islands,
+        "max_workers": validated.evolution.max_workers,
+    }
+
+
+def get_launch_questionnaire(
+    task_dir: str,
+    seed_runtime_seconds: float | None = None,
+    round_number: int | None = None,
+) -> dict[str, Any]:
+    """Builds the 2-round harness-agnostic pre-launch configuration menu.
+
+    Dynamically inspects installed CLI backends (``agy``, ``claude``,
+    ``codex``) and the target task's configuration to return structured
+    multiple-choice options with ``(Recommended)`` defaults and concrete
+    ``config_patch`` payloads.
+
+    Args:
+      task_dir: Path to a task directory containing ``config.yaml`` or directly
+        to a task YAML configuration file.
+      seed_runtime_seconds: Optional measured seed evaluation runtime in
+        seconds; when above 5.0 seconds, adapts the recommended iteration and
+        wall-time budget automatically.
+      round_number: Optional filter (``1`` or ``2``) to return only one round.
+
+    Returns:
+      Dictionary containing ``ok``, detected environment metadata, ``rounds``,
+      and ``harness_rendering_hints``.
+    """
+    arg_error = _validate_questionnaire_args(round_number, seed_runtime_seconds)
+    if arg_error is not None:
+        return _sanitize_payload({"ok": False, "error": arg_error})
+    task_path = pathlib.Path(task_dir).expanduser()
+    try:
+        task_config = config.load_task_config(task_path)
+    except exceptions.LocalAlphaEvolveError as error:
+        return _sanitize_payload({"ok": False, "error": str(error)})
+
+    resolved_dir, _ = _resolve_config_yaml_path(task_path)
+    available_cli = list(list_backends()["available_cli_backends"])
+    all_rounds = [
+        _build_round_one(available_cli),
+        _build_round_two(seed_runtime_seconds),
+    ]
+    selected_rounds = (
+        all_rounds if round_number is None else [all_rounds[round_number - 1]]
+    )
+    return _sanitize_payload(
+        {
+            "ok": True,
+            "task_dir": str(resolved_dir),
+            "task_name": task_config.name,
+            "detected_outer_harness": _detect_outer_harness(),
+            "available_cli_backends": available_cli,
+            "seed_runtime_seconds": seed_runtime_seconds,
+            "rounds": selected_rounds,
+            "harness_rendering_hints": copy.deepcopy(_HARNESS_RENDERING_HINTS),
+        }
+    )
+
+
+def configure_task(
+    task_dir: str,
+    selections: Mapping[str, str] | None = None,
+    overrides: Mapping[str, Any] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Applies pre-launch questionnaire selections and overrides to a task.
+
+    Validates the resulting config via :meth:`config.TaskConfig.from_dict`
+    and atomically writes ``config.yaml`` (preserving relative task paths)
+    unless ``dry_run=True``.
+
+    Args:
+      task_dir: Path to a task directory or task YAML configuration file.
+      selections: Optional mapping of questionnaire question IDs to chosen
+        option IDs or exact option labels.
+      overrides: Optional mapping of dotted keys (such as ``llm.model`` or
+        ``evolution.target_score``) or nested dicts to merge after selections.
+      dry_run: If True, validates and returns the effective configuration
+        without writing ``config.yaml`` to disk.
+
+    Returns:
+      Dictionary with ``ok``, ``task_dir``, ``config_path``, ``dry_run``,
+      ``applied_selections``, ``effective_summary``, and ``cli_command``.
+    """
+    questionnaire = get_launch_questionnaire(task_dir)
+    if not questionnaire.get("ok"):
+        return questionnaire
+
+    task_path = pathlib.Path(task_dir).expanduser()
+    resolved_dir, config_path = _resolve_config_yaml_path(task_path)
+    try:
+        task_settings = _load_serializable_task_settings(
+            task_path, resolved_dir, config_path
+        )
+        applied = _apply_selections_and_overrides(
+            task_settings,
+            _build_option_lookup(questionnaire),
+            selections,
+            overrides,
+        )
+        validated = config.TaskConfig.from_dict(
+            {**task_settings, "task_dir": str(resolved_dir)}
+        )
+        if not dry_run:
+            _atomic_write_text(
+                config_path, yaml.safe_dump(task_settings, sort_keys=False)
+            )
+            validated = config.load_task_config(config_path)
+    except (exceptions.LocalAlphaEvolveError, ValueError, OSError) as error:
+        return _sanitize_payload({"ok": False, "error": str(error)})
+
+    return _sanitize_payload(
+        {
+            "ok": True,
+            "task_dir": str(resolved_dir),
+            "config_path": str(config_path),
+            "dry_run": dry_run,
+            "applied_selections": applied,
+            "effective_summary": _build_effective_summary(
+                validated, resolved_dir
+            ),
+            "cli_command": f"local-alphaevolve run --task {resolved_dir}",
+        }
+    )
+
+
 TOOLS: dict[str, Callable[..., dict[str, Any]]] = {
     "ping": ping,
     "list_backends": list_backends,
     "scaffold_task": scaffold_task,
     "validate_task": validate_task,
+    "get_launch_questionnaire": get_launch_questionnaire,
+    "configure_task": configure_task,
     "run_evolution": run_evolution,
     "resume_evolution": resume_evolution,
     "inspect_run": inspect_run,

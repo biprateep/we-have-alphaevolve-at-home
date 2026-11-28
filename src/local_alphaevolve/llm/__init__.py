@@ -14,6 +14,7 @@ from local_alphaevolve.llm import openai_engine
 
 MUTATION_JSON_SCHEMA = base.MUTATION_JSON_SCHEMA
 PURE_MUTATOR_SYSTEM_PROMPT = base.PURE_MUTATOR_SYSTEM_PROMPT
+RoutingContext = base.RoutingContext
 LLMEngine = base.LLMEngine
 BaseCLIEngine = cli_engines.BaseCLIEngine
 AgyCLIEngine = cli_engines.AgyCLIEngine
@@ -23,6 +24,7 @@ build_sanitized_env = cli_engines.build_sanitized_env
 extract_cli_response_text = cli_engines.extract_cli_response_text
 OpenAICompatibleEngine = openai_engine.OpenAICompatibleEngine
 MockLLMEngine = mock_engine.MockLLMEngine
+EnsembleArm = ensemble.EnsembleArm
 EnsembleLLMEngine = ensemble.EnsembleLLMEngine
 
 __all__ = [
@@ -30,12 +32,14 @@ __all__ = [
     "BaseCLIEngine",
     "ClaudeCLIEngine",
     "CodexCLIEngine",
+    "EnsembleArm",
     "EnsembleLLMEngine",
     "LLMEngine",
     "MUTATION_JSON_SCHEMA",
     "MockLLMEngine",
     "OpenAICompatibleEngine",
     "PURE_MUTATOR_SYSTEM_PROMPT",
+    "RoutingContext",
     "build_sanitized_env",
     "create_engine",
     "create_single_engine",
@@ -98,7 +102,7 @@ def create_engine(
     if not task_config.llm_ensemble:
         return create_single_engine(task_config.llm, seed=seed)
 
-    entries: list[tuple[base.LLMEngine, float]] = []
+    arms: list[ensemble.EnsembleArm] = []
     seen_names: set[str] = set()
     for index, member_config in enumerate(task_config.llm_ensemble):
         engine = create_single_engine(member_config, seed=seed + index)
@@ -109,14 +113,27 @@ def create_engine(
             )
             engine = create_single_engine(updated_config, seed=seed + index)
         seen_names.add(engine.name)
-        entries.append((engine, member_config.weight))
+        arms.append(
+            ensemble.EnsembleArm(
+                engine=engine,
+                weight=member_config.weight,
+                tier=member_config.tier,
+                cost_weight=member_config.cost_weight,
+            )
+        )
 
+    evolution_cfg = task_config.evolution
     try:
         return ensemble.EnsembleLLMEngine(
-            entries=entries,
-            strategy=task_config.evolution.ensemble_strategy,
-            ucb_exploration=task_config.evolution.ucb_exploration,
+            entries=arms,
+            strategy=evolution_cfg.ensemble_strategy,
+            ucb_exploration=evolution_cfg.ucb_exploration,
             seed=seed,
+            ucb_discount=evolution_cfg.ucb_discount,
+            stagnation_escalation_steps=(
+                evolution_cfg.stagnation_escalation_steps
+            ),
+            frontier_cadence=evolution_cfg.frontier_cadence,
         )
     except ValueError as error:
         raise exceptions.ConfigError(str(error)) from error

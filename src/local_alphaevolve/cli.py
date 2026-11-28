@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import pathlib
+import re
 import sys
 import time
 from typing import Any
@@ -21,6 +22,65 @@ from local_alphaevolve import storage
 
 _SUPPORTED_BACKENDS = ("agy", "claude", "codex", "openai", "mock")
 _SUPPORTED_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+_SUPPORTED_ENSEMBLE_STRATEGIES = (
+    "weighted",
+    "ucb1",
+    "discounted_ucb",
+    "tiered",
+)
+_DURATION_PATTERN = re.compile(
+    r"^\s*([0-9]+(?:\.[0-9]+)?|\.[0-9]+)\s*([a-zA-Z]*)\s*$"
+)
+_DURATION_MULTIPLIERS: dict[str, float] = {
+    "": 1.0,
+    "s": 1.0,
+    "sec": 1.0,
+    "secs": 1.0,
+    "second": 1.0,
+    "seconds": 1.0,
+    "m": 60.0,
+    "min": 60.0,
+    "mins": 60.0,
+    "minute": 60.0,
+    "minutes": 60.0,
+    "h": 3600.0,
+    "hr": 3600.0,
+    "hrs": 3600.0,
+    "hour": 3600.0,
+    "hours": 3600.0,
+    "d": 86400.0,
+    "day": 86400.0,
+    "days": 86400.0,
+}
+
+
+def parse_duration_seconds(raw_duration: str) -> float:
+    """Parses a positive wall-time duration string into seconds.
+
+    Accepts plain numeric seconds (e.g. ``"45"``, ``"12.5"``) or suffixed
+    values such as ``"30s"``, ``"5m"``, ``"1.5h"``, or ``"1d"``.
+
+    Args:
+        raw_duration: Human-readable positive duration string.
+
+    Returns:
+        Duration in seconds as a positive float.
+    """
+    match = _DURATION_PATTERN.match(raw_duration)
+    if match is None:
+        raise ValueError(f"Invalid duration format: {raw_duration!r}")
+    amount = float(match.group(1))
+    unit = match.group(2).lower()
+    if unit not in _DURATION_MULTIPLIERS:
+        raise ValueError(
+            f"Unsupported duration unit {unit!r} in {raw_duration!r}"
+        )
+    seconds = amount * _DURATION_MULTIPLIERS[unit]
+    if not math.isfinite(seconds) or seconds <= 0.0:
+        raise ValueError(
+            f"Duration must be finite and positive: {raw_duration!r}"
+        )
+    return seconds
 
 
 def _configure_logging(verbose: bool) -> None:
@@ -47,6 +107,10 @@ def _apply_cli_overrides(
     is_resume: bool,
 ) -> None:
     """Applies CLI flag overrides onto a loaded ``TaskConfig`` in place."""
+    if args.unlimited and args.iterations is not None:
+        raise exceptions.ConfigError(
+            "--unlimited cannot be combined with --iterations."
+        )
     if args.backend is not None:
         task_config.llm.backend = args.backend
         if task_config.llm_ensemble:
@@ -67,8 +131,27 @@ def _apply_cli_overrides(
         task_config.evolution.max_workers = args.workers
     if args.seed is not None and not is_resume:
         task_config.evolution.seed = args.seed
-    if args.iterations is not None and not is_resume:
+    if args.unlimited:
+        task_config.evolution.max_iterations = None
+    elif args.iterations is not None and not is_resume:
         task_config.evolution.max_iterations = args.iterations
+    if args.max_time is not None:
+        try:
+            task_config.evolution.max_wall_time_seconds = (
+                parse_duration_seconds(args.max_time)
+            )
+        except ValueError as error:
+            raise exceptions.ConfigError(str(error)) from error
+    if args.target_score is not None:
+        task_config.evolution.target_score = float(args.target_score)
+    if args.max_stagnant is not None:
+        if args.max_stagnant < 1:
+            raise exceptions.ConfigError(
+                f"--max-stagnant must be >= 1: {args.max_stagnant=}"
+            )
+        task_config.evolution.max_stagnant_iterations = args.max_stagnant
+    if args.ensemble_strategy is not None:
+        task_config.evolution.ensemble_strategy = args.ensemble_strategy
 
 
 def _format_score(score: float) -> str:
@@ -82,10 +165,14 @@ def _print_summary(summary: dict[str, Any]) -> None:
     """Prints a compact human-readable run summary to stdout."""
     print(f"Task: {summary['task_name']}")
     print(f"Run directory: {summary['run_dir']}")
-    print(
-        f"Iterations: {summary['completed_iterations']}/"
-        f"{summary['max_iterations']}"
-    )
+    max_iters = summary.get("max_iterations")
+    max_iters_label = str(max_iters) if max_iters is not None else "unlimited"
+    print(f"Iterations: {summary['completed_iterations']}/{max_iters_label}")
+    stop_reason = summary.get("stop_reason")
+    print(f"Stop reason: {stop_reason if stop_reason is not None else 'none'}")
+    print(f"Stagnant iterations: {summary.get('stagnant_iterations', 0)}")
+    elapsed = float(summary.get("elapsed_wall_time_seconds", 0.0))
+    print(f"Elapsed time: {elapsed:.2f}s")
     print(
         f"Archive size: {summary['archive_size']} "
         f"(Pareto front: {summary['pareto_front_size']})"
@@ -183,6 +270,38 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Additional iterations to run beyond checkpoint on --resume.",
     )
     run_parser.add_argument(
+        "--unlimited",
+        action="store_true",
+        help=(
+            "Disable fixed iteration cap (stop via --max-time, --target-score, "
+            "--max-stagnant, or Ctrl-C)."
+        ),
+    )
+    run_parser.add_argument(
+        "--max-time",
+        type=str,
+        default=None,
+        help="Wall-clock budget (e.g. '45', '30s', '5m', '2h').",
+    )
+    run_parser.add_argument(
+        "--target-score",
+        type=float,
+        default=None,
+        help="Stop early once global best score reaches this threshold.",
+    )
+    run_parser.add_argument(
+        "--max-stagnant",
+        type=int,
+        default=None,
+        help="Stop early after N consecutive iterations without a new best.",
+    )
+    run_parser.add_argument(
+        "--ensemble-strategy",
+        choices=_SUPPORTED_ENSEMBLE_STRATEGIES,
+        default=None,
+        help="Override ensemble routing strategy.",
+    )
+    run_parser.add_argument(
         "--workers",
         type=int,
         default=None,
@@ -238,6 +357,7 @@ def _handle_run(args: argparse.Namespace) -> int:
             additional_iterations=additional_iterations,
             task_config=task_config,
         )
+        evo_controller.storage.save_task_config(evo_controller.task_config)
         evo_controller.run()
         _print_summary(evo_controller.get_summary())
         return 0
@@ -274,10 +394,21 @@ def _handle_inspect(run_dir: pathlib.Path) -> int:
     pareto_size = 0
     completed = 0
     stats: dict[str, Any] = {}
+    stagnant_iterations = 0
+    elapsed_wall_time_seconds = 0.0
+    stop_reason: str | None = None
 
     if checkpoint is not None:
         completed = max(0, int(checkpoint.get("next_iteration", 1)) - 1)
         stats = dict(checkpoint.get("stats", {}))
+        stagnant_iterations = int(checkpoint.get("stagnant_iterations", 0))
+        elapsed_wall_time_seconds = float(
+            checkpoint.get("elapsed_wall_time_seconds", 0.0)
+        )
+        raw_stop_reason = checkpoint.get("stop_reason")
+        stop_reason = (
+            str(raw_stop_reason) if raw_stop_reason is not None else None
+        )
         archive_state = checkpoint.get("archive_state")
         if isinstance(archive_state, dict):
             restored_archive = archive.ProgramArchive.from_state(
@@ -309,6 +440,9 @@ def _handle_inspect(run_dir: pathlib.Path) -> int:
         "run_dir": str(run_dir),
         "completed_iterations": completed,
         "max_iterations": task_config.evolution.max_iterations,
+        "stagnant_iterations": stagnant_iterations,
+        "elapsed_wall_time_seconds": elapsed_wall_time_seconds,
+        "stop_reason": stop_reason,
         "archive_size": archive_size,
         "pareto_front_size": pareto_size,
         "best_program_id": best_id,

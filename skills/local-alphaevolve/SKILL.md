@@ -40,6 +40,7 @@ MCP server (`local-alphaevolve-mcp`) or the CLI (`local-alphaevolve`).
 | Capability | Google Antigravity | Claude Code | OpenAI Codex CLI | Fallback (any harness) |
 |---|---|---|---|---|
 | MCP tools | server `local-alphaevolve` | `mcp__local-alphaevolve__*` | server `local-alphaevolve` | CLI JSON mode (below) |
+| `<ask-user>` | `ask_question` | `AskUserQuestion` | `request_user_input` | numbered markdown multiple-choice list with `(Recommended)` first |
 | CLI runner | `local-alphaevolve run ...` | `local-alphaevolve run ...` | `local-alphaevolve run ...` | `uv run local-alphaevolve ...` |
 | `<run-shell>` | `run_command` | `Bash` | `exec_command` | shell command |
 | `<read-file>` / `<write-file>` | `read_file` / `write_file` / `edit_file` | `Read` / `Write` / `Edit` | `apply_patch` / shell | file read/write |
@@ -47,8 +48,9 @@ MCP server (`local-alphaevolve-mcp`) or the CLI (`local-alphaevolve`).
 **Bootstrap (once per session):**
 
 1. **Detect MCP tools.** Check whether `local-alphaevolve` tools (`ping`,
-   `scaffold_task`, `validate_task`, `run_evolution`, `resume_evolution`,
-   `inspect_run`, `get_best_program`, `list_backends`) are available in your
+   `list_backends`, `scaffold_task`, `validate_task`,
+   `get_launch_questionnaire`, `configure_task`, `run_evolution`,
+   `resume_evolution`, `inspect_run`, `get_best_program`) are available in your
    tool list. In Claude Code, deferred MCP tools can be loaded via `ToolSearch`.
 2. **Call `ping`.** Confirm installed CLI mutators (`agy`, `claude`, `codex`)
    and select a backend that is actually present on `PATH`.
@@ -70,9 +72,11 @@ MCP server (`local-alphaevolve-mcp`) or the CLI (`local-alphaevolve`).
 | `ping()` | Health check, package version, `mcp` SDK status, and available CLI backends | First call in every session |
 | `list_backends()` | Detects `agy`, `claude`, `codex` executables plus `openai` and `mock` | Choosing or debugging mutator backends |
 | `scaffold_task(task_dir, name, problem_description, seed_code, evaluator_code, ...)` | Writes validated `seed_program.py`, `evaluator.py`, and `config.yaml` | Setting up a new evolutionary problem |
-| `validate_task(task_dir)` | Checks config, `# EVOLVE-BLOCK-START/END`, Python syntax, and runs a 1-shot seed evaluation | Mandatory gate before every run |
-| `run_evolution(task_dir, output_dir, iterations, backend, model, effort, workers, seed, ...)` | Runs a checkpointed evolutionary search and returns summary, Pareto front, and recent errors | Launching a bounded search budget |
-| `resume_evolution(run_dir, extra_iterations, backend, model, effort, ...)` | Restores exact archive/RNG/engine checkpoint state and continues for `+N` iterations | Extending promising runs without losing state |
+| `validate_task(task_dir)` | Checks config, `# EVOLVE-BLOCK-START/END`, Python syntax, and runs a 1-shot seed evaluation | Mandatory gate before configuring or running |
+| `get_launch_questionnaire(task_dir, seed_runtime_seconds, round_number)` | Builds the 2-round harness-agnostic launch menu tailored to installed CLIs and seed eval speed | Mandatory before launch unless user already specified all parameters |
+| `configure_task(task_dir, selections, overrides, dry_run)` | Applies questionnaire selections and custom dotted/nested overrides, validates, and atomically writes `config.yaml` | Persisting user launch choices before running |
+| `run_evolution(task_dir, output_dir, iterations, backend, model, effort, workers, seed, max_wall_time_seconds, target_score, max_stagnant_iterations, ...)` | Runs a checkpointed evolutionary search under iteration, wall-time, target-score, or stagnation budgets | Launching a bounded or open-ended search |
+| `resume_evolution(run_dir, extra_iterations, backend, model, effort, max_wall_time_seconds, target_score, max_stagnant_iterations, ...)` | Restores exact archive/RNG/engine checkpoint state and continues with updated budgets | Extending promising runs without losing state |
 | `inspect_run(run_dir, top_k, max_recent_errors)` | Summarizes progress, best score/metrics, Pareto front, top candidates, and failure diagnostics | Analyzing runs and guiding next iterations |
 | `get_best_program(run_dir)` | Returns the best candidate's full source code, score, metrics, rationale, and diagnostics | Reading or adopting the winning solution |
 
@@ -102,7 +106,9 @@ Do **not** use this skill for:
 
 ## Workflow
 
-Follow these phases in order. Never skip Phase 3 (`validate_task`).
+Follow these phases in order. Never skip Phase 3 (`validate_task`) or Phase 4
+(Interactive Pre-Launch Handover, unless the user supplied all launch
+parameters upfront).
 
 ### Phase 1 — Formulate the Problem & Evaluator
 
@@ -131,7 +137,7 @@ Call `scaffold_task(...)` (or write `seed_program.py`, `evaluator.py`, and
   {
       "passed": True,
       "score": 0.842,
-      "metrics": {"efficiency": 0.842, "runtime_ms": 12.4},
+      "metrics": {"efficiency": 0.842, "neg_runtime_ms": -12.4},
       "features": {"complexity": 0.35},
       "diagnostics": "Worst case: instance 4 (0.79 efficiency).",
   }
@@ -149,12 +155,40 @@ Call `validate_task(task_dir)` and inspect the returned `eval_result`:
 - Verify that a deliberately broken candidate would fail loudly rather than
   scoring high (guard against reward hacking!).
 
-### Phase 4 — Run Low-Budget, High-Intelligence Evolution
+### Phase 4 — Interactive Pre-Launch Handover (`<HARD-GATE>`)
 
-Prefer **short, inspectable bursts** over blind long runs:
-- Start with `iterations=5` to `15` using a high-reasoning backend
-  (e.g., `backend="agy"`, `effort="high"` or `"xhigh"`, or `claude`/`codex`,
-  or a local vLLM/Ollama `openai` endpoint).
+After `validate_task(task_dir)` passes, hand launch parameter choices cleanly
+to the user before spending any LLM quota:
+
+1. Call `get_launch_questionnaire(task_dir, seed_runtime_seconds=eval_result["runtime_seconds"])`.
+2. Present **Round 1 (`Backend, Model/Effort & Routing`)** via `<ask-user>`,
+   keeping the `(Recommended)` option first while allowing custom "Other"
+   overrides (e.g., custom `llm.model` or `llm.api_base`).
+3. Present **Round 2 (`AlphaEvolve Budget, Search & Guardrails`)** via
+   `<ask-user>`, keeping the `(Recommended)` option first while allowing custom
+   "Other" overrides (e.g., `evolution.target_score`, `evaluator.python_bin`,
+   `evaluator.worker_envs`).
+4. Call `configure_task(task_dir, selections=..., overrides=...)` to validate
+   and atomically update `config.yaml`.
+5. Show a concise **3-line launch summary** (backend/ensemble & routing,
+   stopping budget & guardrails, exact `cli_command`) before invoking
+   `run_evolution`.
+
+Skip Phase 4 **only** when the user explicitly specified all launch parameters
+(backend/ensemble, effort/routing, budget, and guardrails) upfront.
+
+### Phase 5 — Run Flexible-Budget, High-Intelligence Evolution
+
+Choose the stopping criterion that matches your workload instead of guessing a
+fixed iteration count:
+- **Short diagnostic burst (recommended first):** `iterations=5..15` using a
+  high-reasoning backend (`agy`, `claude`, `codex`, or local `openai`).
+- **Wall-time or target-score budget:** Set `--unlimited` (`max_iterations:
+  null`) with `--max-time 30m` (`max_wall_time_seconds`), `--target-score`,
+  and/or `--max-stagnant` (`max_stagnant_iterations`).
+- **Graceful interruption:** Pressing `Ctrl-C` (`SIGINT`/`SIGTERM`) finishes
+  the active iteration atomically and writes `checkpoint.json` with
+  `stop_reason: "interrupted"` so `--resume` continues seamlessly.
 - Call `run_evolution(...)` via MCP or run via CLI:
   ```bash
   local-alphaevolve run \
@@ -162,12 +196,14 @@ Prefer **short, inspectable bursts** over blind long runs:
     --output runs/my_experiment \
     --backend agy \
     --effort high \
-    --iterations 10
+    --unlimited \
+    --max-time 20m \
+    --max-stagnant 10
   ```
 - For rapid dry-run verification of your evaluator and pipeline before spending
   any LLM quota, test with `--backend mock`.
 
-### Phase 5 — Inspect Diagnostics, Pareto Front & Failure Modes
+### Phase 6 — Inspect Diagnostics, Pareto Front & Failure Modes
 
 Call `inspect_run(run_dir)` (or `local-alphaevolve inspect <run_dir>`):
 - Check `stats` (`accepted`, `failed_eval`, `patch_errors`, `syntax_errors`,
@@ -176,9 +212,9 @@ Call `inspect_run(run_dir)` (or `local-alphaevolve inspect <run_dir>`):
   constraint failure, tighten `problem_description` or enrich `evaluator.py`'s
   `diagnostics` before spending more iterations.
 - Inspect `pareto_front` and `top_candidates` to see trade-offs (e.g., score vs
-  runtime).
+  `neg_runtime_ms`).
 
-### Phase 6 — Resume, Refine, or Adopt
+### Phase 7 — Resume, Refine, or Adopt
 
 - **Promising trajectory:** Call `resume_evolution(run_dir, extra_iterations=10)`
   (or `local-alphaevolve run --resume <run_dir> --extra-iterations 10`). Exact
@@ -195,6 +231,13 @@ Call `inspect_run(run_dir)` (or `local-alphaevolve inspect <run_dir>`):
 Never launch `run_evolution` until `validate_task(task_dir)` returns `ok: true`
 with a finite seed score and confirmed `# EVOLVE-BLOCK-START` /
 `# EVOLVE-BLOCK-END` markers (unless `evolve_entire_file: true` is intentional).
+</HARD-GATE>
+
+<HARD-GATE>
+Never launch `run_evolution` without completing Phase 4 (calling
+`get_launch_questionnaire`, presenting Round 1 and Round 2 via `<ask-user>`,
+and applying the choices with `configure_task`), unless the user explicitly
+supplied all launch parameters upfront.
 </HARD-GATE>
 
 <HARD-GATE>
@@ -306,18 +349,18 @@ ln -s /path/to/local-alphaevolve/skills/local-alphaevolve ~/.codex/skills/local-
 
 ---
 
-## Recommended Model & Effort Ensembles
+## Recommended Model & Effort Ensembles & Routing
 
-Match your backend mix and reasoning effort (`minimal`, `low`, `medium`,
-`high`, `xhigh`, `max`) to your iteration budget (modeled on DeepMind
-AlphaEvolve's fast/strong/frontier weighting):
+Match your backend mix, reasoning effort (`minimal`, `low`, `medium`, `high`,
+`xhigh`, `max`), and routing strategy (`weighted`, `ucb1`, `discounted_ucb`,
+`tiered`) to your budget:
 
 | Budget | Recommended Mix | Strategy |
 |---|---|---|
 | **5–30 iterations** (subscription micro-burst) | 50% strong (`effort: high`) + 50% frontier (`effort: high`/`xhigh`) | `weighted` — diagnostic intelligence per call dominates raw sample count |
-| **50–150 iterations** (medium search) | 60% fast (`low`/`medium`) + 25% strong (`high`) + 15% frontier (`high`/`xhigh`) | `weighted` (or `ucb1` for ≥ 80 iterations) |
-| **150–300+ iterations** (AlphaEvolve regime) | 70% fast (`low`) + 20% strong (`medium`/`high`) + 10% frontier (`high`/`xhigh`) | `ucb1` bandit across ensemble members |
-| **Hybrid local GPU + frontier** | 70% local `openai` (vLLM/Ollama on local GPU) + 20% CLI strong + 10% CLI frontier | `ucb1` — high throughput with frontier breakthroughs |
+| **50–150 iterations** (medium search) | 60% fast (`tier: fast`, `low`) + 25% strong (`tier: medium`, `high`) + 15% frontier (`tier: frontier`, `xhigh`) | `tiered` — stays on fast/cheap arms while improving, escalates to `medium`/`frontier` on stagnation (`stagnation_escalation_steps`) or failure streaks, plus periodic `frontier_cadence` checks |
+| **150–300+ iterations** (AlphaEvolve regime) | 70% fast (`cost_weight: 0.25`) + 20% strong (`cost_weight: 1.0`) + 10% frontier (`cost_weight: 4.0`) | `discounted_ucb` — non-stationary (`ucb_discount: 0.9`) cost-aware bandit that adapts as easy gains saturate |
+| **Hybrid local GPU + frontier** | 70% local `openai` (vLLM/Ollama on local GPU, `tier: fast`, `cost_weight: 0.1`) + 20% CLI strong + 10% CLI frontier | `tiered` or `discounted_ucb` — high throughput with frontier breakthroughs |
 
 ---
 
@@ -374,10 +417,11 @@ flowchart TD
   formulate --> scaffold["2. scaffold_task()"]
   scaffold --> validate{{"3. validate_task() gate"}}
   validate -- "fail: fix seed/evaluator" --> scaffold
-  validate -- "pass" --> run["4. run_evolution(iterations=5..15)"]
-  run --> inspect["5. inspect_run()"]
+  validate -- "pass" --> handover{{"4. get_launch_questionnaire() + <ask-user> + configure_task()"}}
+  handover --> run["5. run_evolution()"]
+  run --> inspect["6. inspect_run()"]
   inspect -- "promising: need more search" --> resume["resume_evolution(extra_iterations=...)"]
   resume --> inspect
   inspect -- "diagnostics unclear / loophole" --> formulate
-  inspect -- "converged" --> best["6. get_best_program() + held-out check"]
+  inspect -- "converged" --> best["7. get_best_program() + held-out check"]
 ```

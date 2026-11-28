@@ -26,6 +26,7 @@ from typing import Any
 
 import pytest
 
+from local_alphaevolve import config
 from local_alphaevolve import mcp_server
 
 _SEED_CODE = textwrap.dedent(
@@ -302,6 +303,50 @@ def test_resume_evolution_continues_from_checkpoint(
     assert "return 9.0" in best_after["code"]
 
 
+def test_flexible_budgets_in_run_resume_and_inspect(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies target_score and max_stagnant_iterations via MCP tools."""
+    task_dir = tmp_path / "budget_task"
+    run_dir = tmp_path / "budget_run"
+    _scaffold_demo_task(task_dir, max_iterations=10)
+
+    responses = [
+        _make_diff_response("1.0", "5.0", "Hit target score 5.0 immediately"),
+        _make_diff_response("5.0", "25.0", "Non-improving overshoot"),
+        _make_diff_response("5.0", "25.0", "Second non-improving overshoot"),
+    ]
+    run_out = mcp_server.run_evolution(
+        task_dir=str(task_dir),
+        output_dir=str(run_dir),
+        backend="mock",
+        seed=7,
+        mock_responses=responses,
+        unlimited=True,
+        target_score=5.0,
+        max_wall_time_seconds=60.0,
+    )
+    assert run_out["ok"] is True
+    assert run_out["summary"]["completed_iterations"] == 1
+    assert run_out["summary"]["stop_reason"] == "target_score"
+
+    inspected = mcp_server.inspect_run(str(run_dir))
+    assert inspected["ok"] is True
+    assert inspected["stop_reason"] == "target_score"
+    assert inspected["stagnant_iterations"] == 0
+    assert inspected["elapsed_wall_time_seconds"] >= 0.0
+
+    resumed = mcp_server.resume_evolution(
+        run_dir=str(run_dir),
+        extra_iterations=5,
+        target_score=9.5,
+        max_stagnant_iterations=1,
+    )
+    assert resumed["ok"] is True
+    assert resumed["summary"]["completed_iterations"] == 2
+    assert resumed["summary"]["stop_reason"] == "max_stagnant_iterations"
+
+
 def test_cli_call_mode_and_error_handling(
     capsys: pytest.CaptureFixture[str],
     tmp_path: pathlib.Path,
@@ -322,6 +367,126 @@ def test_cli_call_mode_and_error_handling(
 
     assert mcp_server.main(["call", "nonexistent_tool", "{}"]) == 1
     assert mcp_server.main(["call", "ping", "{not-json"]) == 1
+
+
+def test_get_launch_questionnaire_dynamic_rounds(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies 2-round questionnaire adapts to CLIs, runtime, and filter."""
+    task_dir = tmp_path / "quest_task"
+    _scaffold_demo_task(task_dir)
+
+    fake_paths = {
+        "agy": "/usr/local/bin/agy",
+        "claude": "/usr/local/bin/claude",
+        "codex": "/usr/local/bin/codex",
+    }
+    monkeypatch.setattr(shutil, "which", fake_paths.get)
+
+    full = mcp_server.get_launch_questionnaire(
+        str(task_dir), seed_runtime_seconds=8.0
+    )
+    assert full["ok"] is True
+    assert len(full["rounds"]) == 2
+    assert "antigravity" in full["harness_rendering_hints"]
+    r1_q1 = full["rounds"][0]["questions"][0]["options"]
+    assert r1_q1[0]["id"] == "cross_cli_ensemble"
+    assert r1_q1[0]["recommended"] is True
+    assert r1_q1[0]["label"].startswith("(Recommended) ")
+
+    r2_budget = full["rounds"][1]["questions"][0]["options"][0]
+    assert r2_budget["config_patch"]["evolution"]["max_iterations"] == 15
+
+    only_r2 = mcp_server.get_launch_questionnaire(str(task_dir), round_number=2)
+    assert only_r2["ok"] is True
+    assert len(only_r2["rounds"]) == 1
+    assert only_r2["rounds"][0]["id"] == "budget_search"
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    no_cli = mcp_server.get_launch_questionnaire(str(task_dir), round_number=1)
+    assert no_cli["rounds"][0]["questions"][0]["options"][0]["id"] == (
+        "local_openai"
+    )
+    assert (
+        mcp_server.get_launch_questionnaire(str(task_dir), round_number=3)["ok"]
+        is False
+    )
+
+
+def test_configure_task_selections_ensemble_and_atomic_write(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Applies ID/label selections, creates ensemble, and writes config.yaml."""
+    task_dir = tmp_path / "cfg_task"
+    _scaffold_demo_task(task_dir)
+    monkeypatch.setattr(
+        shutil, "which", {"agy": "/bin/agy", "claude": "/bin/claude"}.get
+    )
+    questionnaire = mcp_server.get_launch_questionnaire(str(task_dir))
+    ensemble_label = questionnaire["rounds"][0]["questions"][0]["options"][0][
+        "label"
+    ]
+    configured = mcp_server.configure_task(
+        str(task_dir),
+        selections={
+            "backend_mode": ensemble_label,
+            "routing_and_effort": "tiered_escalation",
+            "schema_and_isolation": "pure_api_json_schema",
+            "stopping_budget": "overnight_wall_time",
+            "search_and_concurrency": "parallel_islands",
+            "early_stop_guardrails": "plateau_guard",
+        },
+        overrides={"evolution.target_score": 9.5},
+    )
+    assert configured["ok"] is True and configured["dry_run"] is False
+    summary = configured["effective_summary"]
+    assert summary["ensemble_size"] == 3
+    assert summary["ensemble_strategy"] == "tiered"
+    assert summary["max_iterations"] is None
+    assert summary["max_wall_time_seconds"] == pytest.approx(7200.0)
+    assert summary["target_score"] == pytest.approx(9.5)
+    assert summary["max_workers"] == 2
+    reloaded = config.load_task_config(task_dir)
+    assert len(reloaded.llm_ensemble) == 3
+    assert all(member.use_json_schema for member in reloaded.llm_ensemble)
+    raw_yaml = (task_dir / "config.yaml").read_text(encoding="utf-8")
+    assert "seed_program_path: seed_program.py" in raw_yaml
+    assert "evaluator_path: evaluator.py" in raw_yaml
+
+
+def test_configure_task_dry_run_overrides_and_errors(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Tests dry_run, dotted/nested overrides, and invalid selection errors."""
+    task_dir = tmp_path / "dry_task"
+    _scaffold_demo_task(task_dir)
+    before_yaml = (task_dir / "config.yaml").read_text(encoding="utf-8")
+
+    dry = mcp_server.configure_task(
+        str(task_dir),
+        selections={"stopping_budget": "quick_smoke"},
+        overrides={
+            "llm.model": "custom-model",
+            "archive": {"num_islands": 4},
+        },
+        dry_run=True,
+    )
+    assert dry["ok"] is True
+    assert dry["dry_run"] is True
+    assert dry["effective_summary"]["model"] == "custom-model"
+    assert dry["effective_summary"]["num_islands"] == 4
+    assert (task_dir / "config.yaml").read_text(encoding="utf-8") == before_yaml
+
+    bad_sel = mcp_server.configure_task(
+        str(task_dir), selections={"stopping_budget": "does_not_exist"}
+    )
+    assert bad_sel["ok"] is False
+    bad_override = mcp_server.configure_task(
+        str(task_dir), overrides={"evolution.nonexistent_field": 1}
+    )
+    assert bad_override["ok"] is False
 
 
 def test_register_tools_binds_all_handlers() -> None:
