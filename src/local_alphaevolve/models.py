@@ -232,6 +232,7 @@ class ProgramCandidate:
       rationale: Mutation rationale supplied by the LLM backend.
       engine_name: Name of the LLM engine that generated this candidate.
       created_at: ISO-8601 UTC timestamp when the candidate was created.
+      num_visits: Ancestor-propagated PUCT visit counter for tree search.
     """
 
     program_id: str
@@ -244,6 +245,7 @@ class ProgramCandidate:
     rationale: str = ""
     engine_name: str = ""
     created_at: str = ""
+    num_visits: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this program candidate into a JSON-safe dictionary.
@@ -262,6 +264,7 @@ class ProgramCandidate:
             "rationale": self.rationale,
             "engine_name": self.engine_name,
             "created_at": self.created_at,
+            "num_visits": int(self.num_visits),
         }
 
     @classmethod
@@ -286,6 +289,7 @@ class ProgramCandidate:
             rationale=str(data.get("rationale", "")),
             engine_name=str(data.get("engine_name", "")),
             created_at=str(data.get("created_at", "")),
+            num_visits=int(data.get("num_visits", 0)),
         )
 
 

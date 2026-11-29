@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 local-alphaevolve contributors.
 
-"""Command-line interface for running and inspecting local-alphaevolve."""
+"""Command-line interface for running and inspecting algo-evolve."""
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import json
 import logging
 import math
@@ -28,6 +28,8 @@ _SUPPORTED_ENSEMBLE_STRATEGIES = (
     "discounted_ucb",
     "tiered",
 )
+_SUPPORTED_SELECTION_STRATEGIES = ("softmax", "puct", "hybrid")
+_SUPPORTED_PROMPT_STYLES = ("alphaevolve", "era_plan_rewrite", "hybrid")
 _DURATION_PATTERN = re.compile(
     r"^\s*([0-9]+(?:\.[0-9]+)?|\.[0-9]+)\s*([a-zA-Z]*)\s*$"
 )
@@ -101,16 +103,11 @@ def _default_run_dir(task_name: str) -> pathlib.Path:
     return pathlib.Path("runs") / f"{safe_name}_{stamp}"
 
 
-def _apply_cli_overrides(
+def _apply_backend_overrides(
     task_config: config.TaskConfig,
     args: argparse.Namespace,
-    is_resume: bool,
 ) -> None:
-    """Applies CLI flag overrides onto a loaded ``TaskConfig`` in place."""
-    if args.unlimited and args.iterations is not None:
-        raise exceptions.ConfigError(
-            "--unlimited cannot be combined with --iterations."
-        )
+    """Applies LLM backend and schema CLI overrides in place."""
     if args.backend is not None:
         task_config.llm.backend = args.backend
         if task_config.llm_ensemble:
@@ -127,6 +124,38 @@ def _apply_cli_overrides(
         task_config.llm.api_base = args.api_base
     if args.json_schema:
         task_config.llm.use_json_schema = True
+
+
+def _apply_search_overrides(
+    task_config: config.TaskConfig,
+    args: argparse.Namespace,
+) -> None:
+    """Applies ERA archive selection and prompt-style CLI overrides."""
+    if args.ensemble_strategy is not None:
+        task_config.evolution.ensemble_strategy = args.ensemble_strategy
+    if args.selection_strategy is not None:
+        task_config.archive.selection_strategy = args.selection_strategy
+    if args.puct_c is not None:
+        if not math.isfinite(args.puct_c) or args.puct_c < 0.0:
+            raise exceptions.ConfigError(
+                f"--puct-c must be finite and >= 0.0: {args.puct_c=}"
+            )
+        task_config.archive.puct_c = float(args.puct_c)
+    if args.prompt_style is not None:
+        task_config.evolution.prompt_style = args.prompt_style
+
+
+def _apply_cli_overrides(
+    task_config: config.TaskConfig,
+    args: argparse.Namespace,
+    is_resume: bool,
+) -> None:
+    """Applies CLI flag overrides onto a loaded ``TaskConfig`` in place."""
+    if args.unlimited and args.iterations is not None:
+        raise exceptions.ConfigError(
+            "--unlimited cannot be combined with --iterations."
+        )
+    _apply_backend_overrides(task_config, args)
     if args.workers is not None:
         task_config.evolution.max_workers = args.workers
     if args.seed is not None and not is_resume:
@@ -150,8 +179,7 @@ def _apply_cli_overrides(
                 f"--max-stagnant must be >= 1: {args.max_stagnant=}"
             )
         task_config.evolution.max_stagnant_iterations = args.max_stagnant
-    if args.ensemble_strategy is not None:
-        task_config.evolution.ensemble_strategy = args.ensemble_strategy
+    _apply_search_overrides(task_config, args)
 
 
 def _format_score(score: float) -> str:
@@ -195,41 +223,8 @@ def _print_summary(summary: dict[str, Any]) -> None:
         print(f"Best program path: {best_path}")
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    """Constructs the top-level CLI argument parser."""
-    parser = argparse.ArgumentParser(
-        prog="local-alphaevolve",
-        description="CLI-first local evolutionary coding harness.",
-    )
-    parser.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help="Enable debug logging output.",
-    )
-    subparsers = parser.add_subparsers(dest="command", required=True)
-
-    run_parser = subparsers.add_parser(
-        "run",
-        help="Run a fresh evolutionary search or resume from a checkpoint.",
-    )
-    source_group = run_parser.add_mutually_exclusive_group(required=True)
-    source_group.add_argument(
-        "--task",
-        type=pathlib.Path,
-        help="Path to a task directory or config.yaml file.",
-    )
-    source_group.add_argument(
-        "--resume",
-        type=pathlib.Path,
-        help="Path to an existing run directory to resume from checkpoint.",
-    )
-    run_parser.add_argument(
-        "--output",
-        type=pathlib.Path,
-        default=None,
-        help="Output run directory (default: runs/<task>_<timestamp>).",
-    )
+def _add_backend_arguments(run_parser: argparse.ArgumentParser) -> None:
+    """Registers LLM backend override flags on the ``run`` subparser."""
     run_parser.add_argument(
         "--backend",
         choices=_SUPPORTED_BACKENDS,
@@ -255,6 +250,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override base URL for OpenAI-compatible HTTP backend.",
     )
     run_parser.add_argument(
+        "--json-schema",
+        action="store_true",
+        help="Request JSON-schema structured mutation output from the backend.",
+    )
+
+
+def _add_budget_arguments(run_parser: argparse.ArgumentParser) -> None:
+    """Registers iteration and stopping-budget flags on ``run``."""
+    run_parser.add_argument(
         "--iterations",
         type=int,
         default=None,
@@ -272,10 +276,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--unlimited",
         action="store_true",
-        help=(
-            "Disable fixed iteration cap (stop via --max-time, --target-score, "
-            "--max-stagnant, or Ctrl-C)."
-        ),
+        help="Disable fixed iteration cap (stop via time/score/stagnant).",
     )
     run_parser.add_argument(
         "--max-time",
@@ -295,6 +296,35 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Stop early after N consecutive iterations without a new best.",
     )
+
+
+def _add_era_arguments(run_parser: argparse.ArgumentParser) -> None:
+    """Registers ERA archive selection and prompt-style flags on ``run``."""
+    run_parser.add_argument(
+        "--selection-strategy",
+        choices=_SUPPORTED_SELECTION_STRATEGIES,
+        default=None,
+        help="Override archive parent selection (softmax, puct, hybrid).",
+    )
+    run_parser.add_argument(
+        "--puct-c",
+        type=float,
+        default=None,
+        help="Override PUCT exploration constant (>= 0.0).",
+    )
+    run_parser.add_argument(
+        "--prompt-style",
+        choices=_SUPPORTED_PROMPT_STYLES,
+        default=None,
+        help=(
+            "Override mutation prompt style "
+            "(alphaevolve, era_plan_rewrite, hybrid)."
+        ),
+    )
+
+
+def _add_runtime_arguments(run_parser: argparse.ArgumentParser) -> None:
+    """Registers ensemble routing, worker, and seed flags on ``run``."""
     run_parser.add_argument(
         "--ensemble-strategy",
         choices=_SUPPORTED_ENSEMBLE_STRATEGIES,
@@ -313,11 +343,53 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Random seed for fresh runs.",
     )
-    run_parser.add_argument(
-        "--json-schema",
-        action="store_true",
-        help="Request JSON-schema structured mutation output from the backend.",
+
+
+def _configure_run_parser(
+    subparsers: Any,
+) -> None:
+    """Adds and configures the ``run`` subcommand parser."""
+    run_parser = subparsers.add_parser(
+        "run",
+        help="Run a fresh evolutionary search or resume from a checkpoint.",
     )
+    source_group = run_parser.add_mutually_exclusive_group(required=True)
+    source_group.add_argument(
+        "--task",
+        type=pathlib.Path,
+        help="Path to a task directory or config.yaml file.",
+    )
+    source_group.add_argument(
+        "--resume",
+        type=pathlib.Path,
+        help="Path to an existing run directory to resume from checkpoint.",
+    )
+    run_parser.add_argument(
+        "--output",
+        type=pathlib.Path,
+        default=None,
+        help="Output run directory (default: runs/<task>_<timestamp>).",
+    )
+    _add_backend_arguments(run_parser)
+    _add_budget_arguments(run_parser)
+    _add_era_arguments(run_parser)
+    _add_runtime_arguments(run_parser)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    """Constructs the top-level CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="algo-evolve",
+        description="CLI-first local evolutionary coding harness.",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Enable debug logging output.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+    _configure_run_parser(subparsers)
 
     inspect_parser = subparsers.add_parser(
         "inspect",
@@ -326,41 +398,44 @@ def _build_parser() -> argparse.ArgumentParser:
     inspect_parser.add_argument(
         "run_dir",
         type=pathlib.Path,
-        help="Path to a local-alphaevolve run directory.",
+        help="Path to an algo-evolve / local-alphaevolve run directory.",
     )
     return parser
+
+
+def _handle_resume(args: argparse.Namespace) -> int:
+    """Resumes an existing checkpointed run with optional CLI overrides."""
+    run_dir = args.resume
+    run_storage = storage.RunStorage(run_dir)
+    checkpoint = run_storage.load_checkpoint()
+    if checkpoint is None:
+        raise exceptions.ConfigError(f"No checkpoint.json found in {run_dir}")
+    task_config = run_storage.load_task_config()
+    _apply_cli_overrides(task_config, args, is_resume=True)
+
+    completed = max(0, int(checkpoint.get("next_iteration", 1)) - 1)
+    additional_iterations: int | None = args.extra_iterations
+    if additional_iterations is None and args.iterations is not None:
+        if args.iterations > completed:
+            task_config.evolution.max_iterations = args.iterations
+        else:
+            additional_iterations = args.iterations
+
+    evo_controller = controller.EvolutionController.resume(
+        run_dir=run_dir,
+        additional_iterations=additional_iterations,
+        task_config=task_config,
+    )
+    evo_controller.storage.save_task_config(evo_controller.task_config)
+    evo_controller.run()
+    _print_summary(evo_controller.get_summary())
+    return 0
 
 
 def _handle_run(args: argparse.Namespace) -> int:
     """Executes the ``run`` subcommand."""
     if args.resume is not None:
-        run_dir = args.resume
-        run_storage = storage.RunStorage(run_dir)
-        checkpoint = run_storage.load_checkpoint()
-        if checkpoint is None:
-            raise exceptions.ConfigError(
-                f"No checkpoint.json found in {run_dir}"
-            )
-        task_config = run_storage.load_task_config()
-        _apply_cli_overrides(task_config, args, is_resume=True)
-
-        completed = max(0, int(checkpoint.get("next_iteration", 1)) - 1)
-        additional_iterations: int | None = args.extra_iterations
-        if additional_iterations is None and args.iterations is not None:
-            if args.iterations > completed:
-                task_config.evolution.max_iterations = args.iterations
-            else:
-                additional_iterations = args.iterations
-
-        evo_controller = controller.EvolutionController.resume(
-            run_dir=run_dir,
-            additional_iterations=additional_iterations,
-            task_config=task_config,
-        )
-        evo_controller.storage.save_task_config(evo_controller.task_config)
-        evo_controller.run()
-        _print_summary(evo_controller.get_summary())
-        return 0
+        return _handle_resume(args)
 
     task_config = config.load_task_config(args.task)
     _apply_cli_overrides(task_config, args, is_resume=False)
@@ -378,6 +453,78 @@ def _handle_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def _inspect_from_checkpoint(
+    checkpoint: Mapping[str, Any],
+    task_config: config.TaskConfig,
+) -> dict[str, Any]:
+    """Extracts inspect summary metrics from a persisted checkpoint."""
+    raw_stop_reason = checkpoint.get("stop_reason")
+    result: dict[str, Any] = {
+        "completed_iterations": max(
+            0, int(checkpoint.get("next_iteration", 1)) - 1
+        ),
+        "stats": dict(checkpoint.get("stats", {})),
+        "stagnant_iterations": int(checkpoint.get("stagnant_iterations", 0)),
+        "elapsed_wall_time_seconds": float(
+            checkpoint.get("elapsed_wall_time_seconds", 0.0)
+        ),
+        "stop_reason": (
+            str(raw_stop_reason) if raw_stop_reason is not None else None
+        ),
+        "archive_size": 0,
+        "pareto_front_size": 0,
+        "best_program_id": None,
+        "best_score": float("-inf"),
+        "best_metrics": {},
+    }
+    archive_state = checkpoint.get("archive_state")
+    if isinstance(archive_state, dict):
+        restored_archive = archive.ProgramArchive.from_state(
+            archive_state,
+            task_config.archive,
+        )
+        result["archive_size"] = restored_archive.size
+        result["pareto_front_size"] = len(restored_archive.get_pareto_front())
+        best = restored_archive.get_best()
+        if best is not None:
+            result["best_program_id"] = best.program_id
+            result["best_score"] = best.eval_result.score
+            result["best_metrics"] = dict(best.eval_result.metrics)
+    return result
+
+
+def _inspect_from_traces(
+    run_storage: storage.RunStorage,
+) -> dict[str, Any]:
+    """Extracts fallback inspect summary metrics from trace.jsonl."""
+    traces = run_storage.read_traces()
+    best_id: str | None = None
+    best_score = float("-inf")
+    best_metrics: dict[str, Any] = {}
+    completed = max((record.iteration for record in traces), default=0)
+    for record in traces:
+        if (
+            record.eval_result is not None
+            and record.eval_result.passed
+            and record.eval_result.score > best_score
+        ):
+            best_id = record.candidate_id
+            best_score = record.eval_result.score
+            best_metrics = dict(record.eval_result.metrics)
+    return {
+        "completed_iterations": completed,
+        "stats": {},
+        "stagnant_iterations": 0,
+        "elapsed_wall_time_seconds": 0.0,
+        "stop_reason": None,
+        "archive_size": 0,
+        "pareto_front_size": 0,
+        "best_program_id": best_id,
+        "best_score": best_score,
+        "best_metrics": best_metrics,
+    }
+
+
 def _handle_inspect(run_dir: pathlib.Path) -> int:
     """Executes the ``inspect`` subcommand for a completed or active run."""
     if not run_dir.exists():
@@ -385,78 +532,25 @@ def _handle_inspect(run_dir: pathlib.Path) -> int:
     run_storage = storage.RunStorage(run_dir)
     task_config = run_storage.load_task_config()
     checkpoint = run_storage.load_checkpoint()
-    traces = run_storage.read_traces()
-
-    best_id: str | None = None
-    best_score = float("-inf")
-    best_metrics: dict[str, Any] = {}
-    archive_size = 0
-    pareto_size = 0
-    completed = 0
-    stats: dict[str, Any] = {}
-    stagnant_iterations = 0
-    elapsed_wall_time_seconds = 0.0
-    stop_reason: str | None = None
-
-    if checkpoint is not None:
-        completed = max(0, int(checkpoint.get("next_iteration", 1)) - 1)
-        stats = dict(checkpoint.get("stats", {}))
-        stagnant_iterations = int(checkpoint.get("stagnant_iterations", 0))
-        elapsed_wall_time_seconds = float(
-            checkpoint.get("elapsed_wall_time_seconds", 0.0)
-        )
-        raw_stop_reason = checkpoint.get("stop_reason")
-        stop_reason = (
-            str(raw_stop_reason) if raw_stop_reason is not None else None
-        )
-        archive_state = checkpoint.get("archive_state")
-        if isinstance(archive_state, dict):
-            restored_archive = archive.ProgramArchive.from_state(
-                archive_state,
-                task_config.archive,
-            )
-            archive_size = restored_archive.size
-            pareto_size = len(restored_archive.get_pareto_front())
-            best = restored_archive.get_best()
-            if best is not None:
-                best_id = best.program_id
-                best_score = best.eval_result.score
-                best_metrics = dict(best.eval_result.metrics)
-    elif traces:
-        completed = max(record.iteration for record in traces)
-        for record in traces:
-            if (
-                record.eval_result is not None
-                and record.eval_result.passed
-                and record.eval_result.score > best_score
-            ):
-                best_id = record.candidate_id
-                best_score = record.eval_result.score
-                best_metrics = dict(record.eval_result.metrics)
-
+    details = (
+        _inspect_from_checkpoint(checkpoint, task_config)
+        if checkpoint is not None
+        else _inspect_from_traces(run_storage)
+    )
     best_path = run_dir / "best_program.py"
     summary: dict[str, Any] = {
         "task_name": task_config.name,
         "run_dir": str(run_dir),
-        "completed_iterations": completed,
         "max_iterations": task_config.evolution.max_iterations,
-        "stagnant_iterations": stagnant_iterations,
-        "elapsed_wall_time_seconds": elapsed_wall_time_seconds,
-        "stop_reason": stop_reason,
-        "archive_size": archive_size,
-        "pareto_front_size": pareto_size,
-        "best_program_id": best_id,
-        "best_score": best_score,
-        "best_metrics": best_metrics,
         "best_program_path": str(best_path) if best_path.exists() else None,
-        "stats": stats,
+        **details,
     }
     _print_summary(summary)
     return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Entry point for the ``local-alphaevolve`` CLI.
+    """Entry point for the ``algo-evolve`` / ``local-alphaevolve`` CLI.
 
     Args:
         argv: Optional sequence of command-line arguments. Uses ``sys.argv[1:]``

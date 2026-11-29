@@ -46,6 +46,18 @@ _JSON_FENCE_RE = re.compile(
     r"```json[ \t]*\r?\n(.*?)```",
     re.DOTALL | re.IGNORECASE,
 )
+_ERA_EXPLANATION_RE = re.compile(
+    r"<explanation>(.*?)</explanation>",
+    re.DOTALL | re.IGNORECASE,
+)
+_ERA_PLAN_RE = re.compile(
+    r"<plan>(.*?)</plan>",
+    re.DOTALL | re.IGNORECASE,
+)
+_ERA_REWRITE_RE = re.compile(
+    r"<rewrite>(.*?)</rewrite>",
+    re.DOTALL | re.IGNORECASE,
+)
 
 
 @dataclasses.dataclass
@@ -243,10 +255,11 @@ def _try_parse_json_object(raw_text: str) -> dict[str, Any] | None:
     candidates: list[str] = [raw_text.strip()]
     for match in _JSON_FENCE_RE.finditer(raw_text):
         candidates.append(match.group(1).strip())
-    first_brace = raw_text.find("{")
-    last_brace = raw_text.rfind("}")
-    if first_brace != -1 and last_brace > first_brace:
-        candidates.append(raw_text[first_brace : last_brace + 1])
+    if _ERA_REWRITE_RE.search(raw_text) is None:
+        first_brace = raw_text.find("{")
+        last_brace = raw_text.rfind("}")
+        if first_brace != -1 and last_brace > first_brace:
+            candidates.append(raw_text[first_brace : last_brace + 1])
 
     for candidate in candidates:
         if not candidate:
@@ -335,13 +348,49 @@ def _recover_escaped_edits(raw_text: str) -> list[tuple[str, str]]:
     return extract_edit_blocks(normalized)
 
 
+def _parse_era_xml_tags(
+    raw_text: str,
+) -> tuple[str, str, str | None] | None:
+    """Parses ERA ``<explanation>``/``<plan>``/``<rewrite>`` tagged output."""
+    rewrite_match = _ERA_REWRITE_RE.search(raw_text)
+    if rewrite_match is None:
+        return None
+    explanation_match = _ERA_EXPLANATION_RE.search(raw_text)
+    plan_match = _ERA_PLAN_RE.search(raw_text)
+    rationale_parts: list[str] = []
+    if explanation_match is not None and explanation_match.group(1).strip():
+        rationale_parts.append(explanation_match.group(1).strip())
+    if plan_match is not None and plan_match.group(1).strip():
+        rationale_parts.append(f"Plan: {plan_match.group(1).strip()}")
+    rationale = "\n\n".join(rationale_parts)
+    if not rationale:
+        rationale = raw_text[: rewrite_match.start()].strip()
+
+    rewrite_body = rewrite_match.group(1)
+    edits = extract_edit_blocks(rewrite_body)
+    if not edits:
+        edits = _recover_escaped_edits(rewrite_body)
+    if edits:
+        return rationale, _format_edits_as_diff_text(edits), None
+
+    fenced = extract_code_block(rewrite_body)
+    if fenced is not None:
+        return rationale, "", fenced
+
+    cleaned = rewrite_body.strip("\r\n")
+    if cleaned.strip():
+        return rationale, "", cleaned
+    return None
+
+
 def parse_mutation_text(raw_text: str) -> tuple[str, str, str | None]:
     """Parses raw LLM output into rationale, diff text, and replacement code.
 
     Supports structured JSON objects (with ``rationale``, ``diff``,
-    ``replacement_block``, or ``code``), raw or fenced ``SEARCH/REPLACE``
-    blocks, and fenced Python replacement blocks, recovering gracefully from
-    surrounding prose or malformed JSON.
+    ``replacement_block``, or ``code``), ERA ``<explanation>``/``<plan>``/
+    ``<rewrite>`` XML tags, raw or fenced ``SEARCH/REPLACE`` blocks, and fenced
+    Python replacement blocks, recovering gracefully from surrounding prose or
+    malformed JSON.
 
     Args:
       raw_text: Unprocessed text returned by an LLM backend.
@@ -354,6 +403,10 @@ def parse_mutation_text(raw_text: str) -> tuple[str, str, str | None]:
         from_json = _parse_from_json_dict(parsed_json)
         if from_json is not None:
             return from_json
+
+    from_era = _parse_era_xml_tags(raw_text)
+    if from_era is not None:
+        return from_era
 
     edits = extract_edit_blocks(raw_text)
     if not edits:

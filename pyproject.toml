@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "local-alphaevolve"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local CLI-first evolutionary coding agent inspired by AlphaEvolve."
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
@@ -19,6 +19,8 @@ mcp = [
 ]
 
 [project.scripts]
+algo-evolve = "local_alphaevolve.cli:main"
+algo-evolve-mcp = "local_alphaevolve.mcp_server:main"
 local-alphaevolve = "local_alphaevolve.cli:main"
 local-alphaevolve-mcp = "local_alphaevolve.mcp_server:main"
 

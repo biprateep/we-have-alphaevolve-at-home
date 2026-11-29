@@ -132,7 +132,7 @@ def test_ping_and_list_backends(monkeypatch: pytest.MonkeyPatch) -> None:
 
     pong = mcp_server.ping()
     assert pong["ok"] is True
-    assert pong["server"] == "local-alphaevolve"
+    assert pong["server"] == "algo-evolve"
     assert pong["recommended_backend"] == "agy"
     assert isinstance(pong["mcp_installed"], bool)
     assert pong["nested_isolation"] is True
@@ -373,7 +373,7 @@ def test_get_launch_questionnaire_dynamic_rounds(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
 ) -> None:
-    """Verifies 2-round questionnaire adapts to CLIs, runtime, and filter."""
+    """Verifies 2-round questionnaire adapts to CLIs and seed runtime."""
     task_dir = tmp_path / "quest_task"
     _scaffold_demo_task(task_dir)
 
@@ -397,6 +397,19 @@ def test_get_launch_questionnaire_dynamic_rounds(
 
     r2_budget = full["rounds"][1]["questions"][0]["options"][0]
     assert r2_budget["config_patch"]["evolution"]["max_iterations"] == 15
+    r2_search = full["rounds"][1]["questions"][1]["options"]
+    assert r2_search[0]["id"] == "hybrid_islands_puct"
+    assert r2_search[0]["recommended"] is True
+    assert r2_search[1]["id"] == "era_tree_search"
+
+
+def test_get_launch_questionnaire_round_filter_and_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies round_number filtering and local_openai fallback."""
+    task_dir = tmp_path / "quest_filter_task"
+    _scaffold_demo_task(task_dir)
 
     only_r2 = mcp_server.get_launch_questionnaire(str(task_dir), round_number=2)
     assert only_r2["ok"] is True
@@ -487,6 +500,84 @@ def test_configure_task_dry_run_overrides_and_errors(
         str(task_dir), overrides={"evolution.nonexistent_field": 1}
     )
     assert bad_override["ok"] is False
+
+
+def test_era_options_in_scaffold_and_configure(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies ERA options in scaffold_task and configure_task."""
+    task_dir = tmp_path / "era_task"
+    scaffolded = mcp_server.scaffold_task(
+        task_dir=str(task_dir),
+        name="era_task",
+        problem_description="Maximize compute_value() safely.",
+        seed_code=_SEED_CODE,
+        evaluator_code=_EVALUATOR_CODE,
+        backend="mock",
+        research_ideas=["Try direct jump to 6.0", "Try refined jump to 8.0"],
+        selection_strategy="hybrid",
+        prompt_style="hybrid",
+    )
+    assert scaffolded["ok"] is True
+    loaded = config.load_task_config(task_dir)
+    assert loaded.archive.selection_strategy == "hybrid"
+    assert loaded.evolution.prompt_style == "hybrid"
+    assert len(loaded.research_ideas) == 2
+
+    configured = mcp_server.configure_task(
+        str(task_dir),
+        selections={"search_and_concurrency": "era_tree_search"},
+        research_ideas=["Use ERA PUCT tree search"],
+    )
+    assert configured["ok"] is True
+    summary = configured["effective_summary"]
+    assert summary["selection_strategy"] == "puct"
+    assert summary["puct_c"] == pytest.approx(1.0)
+    assert summary["prompt_style"] == "era_plan_rewrite"
+    assert summary["research_ideas"] == ["Use ERA PUCT tree search"]
+    assert configured["cli_command"].startswith("algo-evolve run --task ")
+
+
+def test_era_invalid_scaffold_strategy_rejected(tmp_path: pathlib.Path) -> None:
+    """Rejects unsupported ERA selection_strategy values during scaffold."""
+    bad = mcp_server.scaffold_task(
+        task_dir=str(tmp_path / "bad_era"),
+        name="bad_era",
+        problem_description="Invalid ERA options.",
+        seed_code=_SEED_CODE,
+        evaluator_code=_EVALUATOR_CODE,
+        backend="mock",
+        selection_strategy="unknown_strategy",
+    )
+    assert bad["ok"] is False
+
+
+def test_era_options_in_run_evolution(tmp_path: pathlib.Path) -> None:
+    """Verifies ERA overrides passed directly to run_evolution."""
+    task_dir = tmp_path / "era_run_task"
+    _scaffold_demo_task(task_dir, max_iterations=1)
+    run_dir = tmp_path / "era_run"
+    era_run = mcp_server.run_evolution(
+        task_dir=str(task_dir),
+        output_dir=str(run_dir),
+        iterations=1,
+        backend="mock",
+        seed=7,
+        mock_responses=[
+            _make_diff_response("1.0", "6.0", "Jump to 6.0 under ERA")
+        ],
+        selection_strategy="hybrid",
+        prompt_style="hybrid",
+        research_ideas=["Test hybrid override at run time"],
+    )
+    assert era_run["ok"] is True
+    assert era_run["summary"]["best_score"] == pytest.approx(6.0)
+    saved_cfg = json.loads(
+        (run_dir / "task_config.json").read_text(encoding="utf-8")
+    )
+    assert saved_cfg["archive"]["selection_strategy"] == "hybrid"
+    assert saved_cfg["evolution"]["prompt_style"] == "hybrid"
+    assert saved_cfg["research_ideas"] == ["Test hybrid override at run time"]
 
 
 def test_register_tools_binds_all_handlers() -> None:

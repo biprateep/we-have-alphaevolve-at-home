@@ -32,6 +32,8 @@ _VALID_ENSEMBLE_STRATEGIES = frozenset(
     {"weighted", "ucb1", "discounted_ucb", "tiered"}
 )
 _VALID_LLM_TIERS = frozenset({"fast", "medium", "frontier"})
+_VALID_SELECTION_STRATEGIES = frozenset({"softmax", "puct", "hybrid"})
+_VALID_PROMPT_STYLES = frozenset({"alphaevolve", "era_plan_rewrite", "hybrid"})
 
 
 def _parse_str_list(raw: Any, field_name: str) -> list[str]:
@@ -146,52 +148,64 @@ def _validate_backend_numbers(
         )
 
 
-def _validate_evolution_settings(
-    max_iterations: int | None,
-    max_workers: int,
-    strategy: str,
-    max_wall_time_seconds: float | None,
-    max_stagnant_iterations: int | None,
-    ucb_discount: float,
-    stagnation_escalation_steps: int,
-    frontier_cadence: int,
-) -> None:
-    """Validates budget and routing constraints on EvolutionConfig fields."""
-    if max_iterations is not None and max_iterations < 0:
+def _validate_evolution_budgets(config: EvolutionConfig) -> None:
+    """Validates worker and stopping-budget constraints on EvolutionConfig."""
+    if config.max_iterations is not None and config.max_iterations < 0:
         raise exceptions.ConfigError(
-            f"evolution.max_iterations must be >= 0: {max_iterations=}"
+            "evolution.max_iterations must be >= 0: "
+            f"max_iterations={config.max_iterations!r}"
         )
-    if max_workers < 1:
+    if config.max_workers < 1:
         raise exceptions.ConfigError(
-            f"evolution.max_workers must be >= 1: {max_workers=}"
+            f"evolution.max_workers must be >= 1: "
+            f"max_workers={config.max_workers!r}"
         )
-    if strategy not in _VALID_ENSEMBLE_STRATEGIES:
-        raise exceptions.ConfigError(
-            f"evolution.ensemble_strategy must be one of "
-            f"{sorted(_VALID_ENSEMBLE_STRATEGIES)}, got {strategy!r}."
-        )
-    if max_wall_time_seconds is not None and max_wall_time_seconds <= 0.0:
+    if (
+        config.max_wall_time_seconds is not None
+        and config.max_wall_time_seconds <= 0.0
+    ):
         raise exceptions.ConfigError(
             "evolution.max_wall_time_seconds must be > 0.0: "
-            f"{max_wall_time_seconds=}"
+            f"max_wall_time_seconds={config.max_wall_time_seconds!r}"
         )
-    if max_stagnant_iterations is not None and max_stagnant_iterations < 1:
+    if (
+        config.max_stagnant_iterations is not None
+        and config.max_stagnant_iterations < 1
+    ):
         raise exceptions.ConfigError(
             "evolution.max_stagnant_iterations must be >= 1: "
-            f"{max_stagnant_iterations=}"
+            f"max_stagnant_iterations={config.max_stagnant_iterations!r}"
         )
-    if not (0.0 < ucb_discount <= 1.0):
+
+
+def _validate_evolution_routing(config: EvolutionConfig) -> None:
+    """Validates ensemble routing and prompt constraints on EvolutionConfig."""
+    if config.ensemble_strategy not in _VALID_ENSEMBLE_STRATEGIES:
         raise exceptions.ConfigError(
-            f"evolution.ucb_discount must be in (0.0, 1.0]: {ucb_discount=}"
+            f"evolution.ensemble_strategy must be one of "
+            f"{sorted(_VALID_ENSEMBLE_STRATEGIES)}, "
+            f"got {config.ensemble_strategy!r}."
         )
-    if stagnation_escalation_steps < 1:
+    if not (0.0 < config.ucb_discount <= 1.0):
+        raise exceptions.ConfigError(
+            "evolution.ucb_discount must be in (0.0, 1.0]: "
+            f"ucb_discount={config.ucb_discount!r}"
+        )
+    if config.stagnation_escalation_steps < 1:
         raise exceptions.ConfigError(
             "evolution.stagnation_escalation_steps must be >= 1: "
-            f"{stagnation_escalation_steps=}"
+            f"stagnation_escalation_steps="
+            f"{config.stagnation_escalation_steps!r}"
         )
-    if frontier_cadence < 0:
+    if config.frontier_cadence < 0:
         raise exceptions.ConfigError(
-            f"evolution.frontier_cadence must be >= 0: {frontier_cadence=}"
+            "evolution.frontier_cadence must be >= 0: "
+            f"frontier_cadence={config.frontier_cadence!r}"
+        )
+    if config.prompt_style not in _VALID_PROMPT_STYLES:
+        raise exceptions.ConfigError(
+            f"evolution.prompt_style must be one of "
+            f"{sorted(_VALID_PROMPT_STYLES)}, got {config.prompt_style!r}."
         )
 
 
@@ -231,6 +245,16 @@ def _optional_str_list(raw: Any, field_name: str) -> list[str] | None:
 def _optional_str(value: Any) -> str | None:
     """Converts a value to str unless it is None."""
     return None if value is None else str(value)
+
+
+def _optional_int(value: Any) -> int | None:
+    """Converts a value to int unless it is None."""
+    return None if value is None else int(value)
+
+
+def _optional_float(value: Any) -> float | None:
+    """Converts a value to float unless it is None."""
+    return None if value is None else float(value)
 
 
 def _resolve_relative_path(raw_path: str, base_dir: pathlib.Path) -> str:
@@ -394,6 +418,11 @@ class ArchiveConfig:
       migration_interval: Accepted additions between ring migrations.
       feature_bins: MAP-Elites grid specs mapping feature names to
         ``(low, high, num_bins)``.
+      selection_strategy: Parent selection policy (``"softmax"``, ``"puct"``,
+        or ``"hybrid"``).
+      puct_c: Exploration constant for ERA PUCT tree search (``>= 0.0``).
+      puct_backprop_on_failure: Whether failed expansions increment ancestor
+        visit counts to discourage repeatedly expanding dead-end parents.
     """
 
     num_islands: int = 3
@@ -406,6 +435,9 @@ class ArchiveConfig:
     feature_bins: dict[str, tuple[float, float, int]] = dataclasses.field(
         default_factory=dict
     )
+    selection_strategy: str = "softmax"
+    puct_c: float = 1.0
+    puct_backprop_on_failure: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this archive configuration to a JSON-safe dictionary.
@@ -425,6 +457,9 @@ class ArchiveConfig:
                 key: [float(low), float(high), int(bins)]
                 for key, (low, high, bins) in self.feature_bins.items()
             },
+            "selection_strategy": self.selection_strategy,
+            "puct_c": float(self.puct_c),
+            "puct_backprop_on_failure": bool(self.puct_backprop_on_failure),
         }
 
     @classmethod
@@ -442,6 +477,8 @@ class ArchiveConfig:
         """
         num_islands = int(data.get("num_islands", 3))
         island_capacity = int(data.get("island_capacity", 32))
+        selection_strategy = str(data.get("selection_strategy", "softmax"))
+        puct_c = float(data.get("puct_c", 1.0))
         if num_islands < 1:
             raise exceptions.ConfigError(
                 f"archive.num_islands must be >= 1: {num_islands=}"
@@ -449,6 +486,16 @@ class ArchiveConfig:
         if island_capacity < 1:
             raise exceptions.ConfigError(
                 f"archive.island_capacity must be >= 1: {island_capacity=}"
+            )
+        if selection_strategy not in _VALID_SELECTION_STRATEGIES:
+            raise exceptions.ConfigError(
+                f"archive.selection_strategy must be one of "
+                f"{sorted(_VALID_SELECTION_STRATEGIES)}, "
+                f"got {selection_strategy!r}."
+            )
+        if puct_c < 0.0:
+            raise exceptions.ConfigError(
+                f"archive.puct_c must be >= 0.0: {puct_c=}"
             )
         return cls(
             num_islands=num_islands,
@@ -459,6 +506,11 @@ class ArchiveConfig:
             softmax_temperature=float(data.get("softmax_temperature", 0.15)),
             migration_interval=int(data.get("migration_interval", 15)),
             feature_bins=_parse_feature_bins(data.get("feature_bins")),
+            selection_strategy=selection_strategy,
+            puct_c=puct_c,
+            puct_backprop_on_failure=bool(
+                data.get("puct_backprop_on_failure", True)
+            ),
         )
 
 
@@ -566,6 +618,8 @@ class EvolutionConfig:
         escalating tiers in ``tiered`` routing.
       frontier_cadence: Periodic interval for frontier-tier calls in ``tiered``
         routing (``0`` disables periodic frontier calls).
+      prompt_style: Mutation prompt format (``"alphaevolve"``,
+        ``"era_plan_rewrite"``, or ``"hybrid"``).
     """
 
     max_iterations: int | None = 50
@@ -580,6 +634,7 @@ class EvolutionConfig:
     ucb_discount: float = 0.9
     stagnation_escalation_steps: int = 4
     frontier_cadence: int = 10
+    prompt_style: str = "alphaevolve"
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this evolution configuration to a JSON-safe dictionary.
@@ -616,6 +671,7 @@ class EvolutionConfig:
                 self.stagnation_escalation_steps
             ),
             "frontier_cadence": int(self.frontier_cadence),
+            "prompt_style": self.prompt_style,
         }
 
     @classmethod
@@ -634,42 +690,30 @@ class EvolutionConfig:
         raw_max_iter = (
             data["max_iterations"] if "max_iterations" in data else 50
         )
-        max_iterations = None if raw_max_iter is None else int(raw_max_iter)
-        max_workers = int(data.get("max_workers", 1))
-        strategy = str(data.get("ensemble_strategy", "weighted"))
-        raw_wall = data.get("max_wall_time_seconds")
-        max_wall = None if raw_wall is None else float(raw_wall)
-        raw_target = data.get("target_score")
-        target_score = None if raw_target is None else float(raw_target)
-        raw_stagnant = data.get("max_stagnant_iterations")
-        max_stagnant = None if raw_stagnant is None else int(raw_stagnant)
-        ucb_discount = float(data.get("ucb_discount", 0.9))
-        escalation_steps = int(data.get("stagnation_escalation_steps", 4))
-        frontier_cadence = int(data.get("frontier_cadence", 10))
-        _validate_evolution_settings(
-            max_iterations=max_iterations,
-            max_workers=max_workers,
-            strategy=strategy,
-            max_wall_time_seconds=max_wall,
-            max_stagnant_iterations=max_stagnant,
-            ucb_discount=ucb_discount,
-            stagnation_escalation_steps=escalation_steps,
-            frontier_cadence=frontier_cadence,
-        )
-        return cls(
-            max_iterations=max_iterations,
-            max_workers=max_workers,
+        config = cls(
+            max_iterations=_optional_int(raw_max_iter),
+            max_workers=int(data.get("max_workers", 1)),
             seed=int(data.get("seed", 42)),
             evolve_entire_file=bool(data.get("evolve_entire_file", False)),
-            ensemble_strategy=strategy,
+            ensemble_strategy=str(data.get("ensemble_strategy", "weighted")),
             ucb_exploration=float(data.get("ucb_exploration", 1.4)),
-            max_wall_time_seconds=max_wall,
-            target_score=target_score,
-            max_stagnant_iterations=max_stagnant,
-            ucb_discount=ucb_discount,
-            stagnation_escalation_steps=escalation_steps,
-            frontier_cadence=frontier_cadence,
+            max_wall_time_seconds=_optional_float(
+                data.get("max_wall_time_seconds")
+            ),
+            target_score=_optional_float(data.get("target_score")),
+            max_stagnant_iterations=_optional_int(
+                data.get("max_stagnant_iterations")
+            ),
+            ucb_discount=float(data.get("ucb_discount", 0.9)),
+            stagnation_escalation_steps=int(
+                data.get("stagnation_escalation_steps", 4)
+            ),
+            frontier_cadence=int(data.get("frontier_cadence", 10)),
+            prompt_style=str(data.get("prompt_style", "alphaevolve")),
         )
+        _validate_evolution_budgets(config)
+        _validate_evolution_routing(config)
+        return config
 
 
 @dataclasses.dataclass
@@ -686,6 +730,7 @@ class TaskConfig:
       archive: Evolutionary archive configuration.
       evaluator: Subprocess evaluator configuration.
       evolution: Evolutionary loop configuration.
+      research_ideas: Optional list of domain hypotheses to seed exploration.
     """
 
     name: str
@@ -703,6 +748,7 @@ class TaskConfig:
     evolution: EvolutionConfig = dataclasses.field(
         default_factory=EvolutionConfig
     )
+    research_ideas: list[str] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this task configuration to a JSON-safe dictionary.
@@ -720,6 +766,7 @@ class TaskConfig:
             "archive": self.archive.to_dict(),
             "evaluator": self.evaluator.to_dict(),
             "evolution": self.evolution.to_dict(),
+            "research_ideas": list(self.research_ideas),
         }
 
     @classmethod
@@ -771,6 +818,9 @@ class TaskConfig:
                 EvolutionConfig.from_dict(evolution_raw)
                 if isinstance(evolution_raw, Mapping)
                 else EvolutionConfig()
+            ),
+            research_ideas=_parse_str_list(
+                data.get("research_ideas"), "research_ideas"
             ),
         )
 

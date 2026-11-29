@@ -14,12 +14,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MCP server and CLI JSON bridge for local-alphaevolve.
+"""MCP server and CLI JSON bridge for algo-evolve (local-alphaevolve).
 
 Exposes the core evolutionary workflow over two identical interfaces:
 
-  local-alphaevolve-mcp                      # MCP stdio server (needs ``mcp``)
-  local-alphaevolve-mcp call <tool> '<json>' # CLI JSON mode (no ``mcp`` needed)
+  algo-evolve-mcp                      # MCP stdio server (needs ``mcp``)
+  algo-evolve-mcp call <tool> '<json>' # CLI JSON mode (no ``mcp`` needed)
 
 All tool handlers are plain module-level functions returning JSON-serializable
 dictionaries so coding agents and tests can invoke them directly.
@@ -58,6 +58,8 @@ _VALID_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
 _VALID_ENSEMBLE_STRATEGIES = frozenset(
     {"weighted", "ucb1", "discounted_ucb", "tiered"}
 )
+_VALID_SELECTION_STRATEGIES = frozenset({"softmax", "puct", "hybrid"})
+_VALID_PROMPT_STYLES = frozenset({"alphaevolve", "era_plan_rewrite", "hybrid"})
 _DIAGNOSTICS_EXCERPT_CHARS = 400
 _SLOW_EVAL_THRESHOLD_SECONDS = 5.0
 _QUESTION_ORDER: tuple[str, ...] = (
@@ -199,6 +201,36 @@ def _apply_llm_overrides(
         task_config.llm.use_json_schema = use_json_schema
     if mock_responses is not None:
         task_config.llm.mock_responses = list(mock_responses)
+
+
+def _apply_era_overrides(
+    task_config: config.TaskConfig,
+    *,
+    research_ideas: Sequence[str] | None = None,
+    selection_strategy: str | None = None,
+    prompt_style: str | None = None,
+) -> None:
+    """Applies optional ERA search, prompt, and idea overrides."""
+    if selection_strategy is not None:
+        if selection_strategy not in _VALID_SELECTION_STRATEGIES:
+            valid = ", ".join(sorted(_VALID_SELECTION_STRATEGIES))
+            raise exceptions.ConfigError(
+                f"Unsupported selection_strategy {selection_strategy!r}; "
+                f"expected one of {valid}."
+            )
+        task_config.archive.selection_strategy = selection_strategy
+    if prompt_style is not None:
+        if prompt_style not in _VALID_PROMPT_STYLES:
+            valid = ", ".join(sorted(_VALID_PROMPT_STYLES))
+            raise exceptions.ConfigError(
+                f"Unsupported prompt_style {prompt_style!r}; "
+                f"expected one of {valid}."
+            )
+        task_config.evolution.prompt_style = prompt_style
+    if research_ideas is not None:
+        task_config.research_ideas = [
+            str(idea).strip() for idea in research_ideas if str(idea).strip()
+        ]
 
 
 def _apply_budget_overrides(
@@ -364,6 +396,8 @@ def _validate_scaffold_inputs(
     max_workers: int,
     timeout_seconds: float,
     evolve_entire_file: bool,
+    selection_strategy: str | None = None,
+    prompt_style: str | None = None,
 ) -> str | None:
     """Validates scaffold parameters and returns an error string if invalid."""
     if not name.strip():
@@ -378,6 +412,13 @@ def _validate_scaffold_inputs(
             f"Unsupported effort {effort!r}; expected one of "
             f"{', '.join(sorted(_VALID_EFFORTS))}."
         )
+    if (
+        selection_strategy is not None
+        and selection_strategy not in _VALID_SELECTION_STRATEGIES
+    ):
+        return f"Unsupported selection_strategy {selection_strategy!r}."
+    if prompt_style is not None and prompt_style not in _VALID_PROMPT_STYLES:
+        return f"Unsupported prompt_style {prompt_style!r}."
     if max_iterations < 0 or max_workers < 1 or timeout_seconds <= 0.0:
         return (
             "Invalid numeric limits: require max_iterations >= 0, "
@@ -406,6 +447,9 @@ def _build_scaffold_yaml(
     max_workers: int,
     timeout_seconds: float,
     evolve_entire_file: bool,
+    research_ideas: Sequence[str] | None = None,
+    selection_strategy: str | None = None,
+    prompt_style: str | None = None,
 ) -> str:
     """Builds the YAML configuration text for a scaffolded task."""
     llm_settings: dict[str, Any] = {"backend": backend}
@@ -413,6 +457,13 @@ def _build_scaffold_yaml(
         llm_settings["model"] = model
     if effort is not None:
         llm_settings["effort"] = effort
+    evolution_settings: dict[str, Any] = {
+        "max_iterations": int(max_iterations),
+        "max_workers": int(max_workers),
+        "evolve_entire_file": bool(evolve_entire_file),
+    }
+    if prompt_style is not None:
+        evolution_settings["prompt_style"] = prompt_style
     yaml_payload: dict[str, Any] = {
         "name": name.strip(),
         "problem_description": problem_description.strip(),
@@ -423,12 +474,14 @@ def _build_scaffold_yaml(
             "mode": "auto",
             "timeout_seconds": float(timeout_seconds),
         },
-        "evolution": {
-            "max_iterations": int(max_iterations),
-            "max_workers": int(max_workers),
-            "evolve_entire_file": bool(evolve_entire_file),
-        },
+        "evolution": evolution_settings,
     }
+    if selection_strategy is not None:
+        yaml_payload["archive"] = {"selection_strategy": selection_strategy}
+    if research_ideas:
+        yaml_payload["research_ideas"] = [
+            str(idea).strip() for idea in research_ideas if str(idea).strip()
+        ]
     return yaml.safe_dump(yaml_payload, sort_keys=False)
 
 
@@ -695,7 +748,7 @@ def ping() -> dict[str, Any]:
     return _sanitize_payload(
         {
             "ok": True,
-            "server": "local-alphaevolve",
+            "server": "algo-evolve",
             "version": local_alphaevolve.__version__,
             "python": sys.version.split()[0],
             "mcp_installed": _mcp_package_available(),
@@ -722,6 +775,9 @@ def scaffold_task(
     timeout_seconds: float = 60.0,
     evolve_entire_file: bool = False,
     overwrite: bool = False,
+    research_ideas: Sequence[str] | None = None,
+    selection_strategy: str | None = None,
+    prompt_style: str | None = None,
 ) -> dict[str, Any]:
     """Creates a ready-to-evolve task directory with seed, evaluator, and YAML.
 
@@ -744,6 +800,12 @@ def scaffold_task(
       timeout_seconds: Per-evaluation wall-clock timeout in seconds (> 0).
       evolve_entire_file: Whether the full seed file is mutable without blocks.
       overwrite: Whether to overwrite existing files in ``task_dir``.
+      research_ideas: Optional list of ERA research hypotheses to seed early
+        branches or break stagnation.
+      selection_strategy: Optional archive selection strategy (``softmax``,
+        ``puct``, or ``hybrid``).
+      prompt_style: Optional prompt style (``alphaevolve``,
+        ``era_plan_rewrite``, or ``hybrid``).
 
     Returns:
       Dictionary indicating success, created file paths, and parsed task
@@ -759,6 +821,8 @@ def scaffold_task(
         max_workers=max_workers,
         timeout_seconds=timeout_seconds,
         evolve_entire_file=evolve_entire_file,
+        selection_strategy=selection_strategy,
+        prompt_style=prompt_style,
     )
     if validation_error is not None:
         return _sanitize_payload({"ok": False, "error": validation_error})
@@ -774,6 +838,9 @@ def scaffold_task(
         max_workers=max_workers,
         timeout_seconds=timeout_seconds,
         evolve_entire_file=evolve_entire_file,
+        research_ideas=research_ideas,
+        selection_strategy=selection_strategy,
+        prompt_style=prompt_style,
     )
     return _write_scaffold_files(
         target_dir, seed_code, evaluator_code, config_text, overwrite
@@ -836,6 +903,25 @@ def validate_task(
     )
 
 
+def _execute_evolution_run(
+    task_config: config.TaskConfig,
+    task_path: pathlib.Path,
+    output_dir: str | None,
+) -> tuple[controller.EvolutionController, pathlib.Path]:
+    """Instantiates and runs ``EvolutionController`` for ``task_config``."""
+    run_path = (
+        pathlib.Path(output_dir).expanduser()
+        if output_dir is not None
+        else _default_output_dir(task_config.name, task_path)
+    )
+    evo_controller = controller.EvolutionController(
+        task_config=task_config,
+        run_dir=run_path,
+    )
+    evo_controller.run()
+    return (evo_controller, run_path)
+
+
 def run_evolution(
     task_dir: str,
     output_dir: str | None = None,
@@ -853,6 +939,9 @@ def run_evolution(
     target_score: float | None = None,
     max_stagnant_iterations: int | None = None,
     ensemble_strategy: str | None = None,
+    research_ideas: Sequence[str] | None = None,
+    selection_strategy: str | None = None,
+    prompt_style: str | None = None,
 ) -> dict[str, Any]:
     """Runs an evolutionary search for a task directory and persists artifacts.
 
@@ -877,6 +966,11 @@ def run_evolution(
       max_stagnant_iterations: Optional consecutive non-improving iteration cap.
       ensemble_strategy: Optional routing strategy (``weighted``, ``ucb1``,
         ``discounted_ucb``, or ``tiered``).
+      research_ideas: Optional list of ERA research hypotheses to seed search.
+      selection_strategy: Optional archive selection strategy (``softmax``,
+        ``puct``, or ``hybrid``).
+      prompt_style: Optional prompt style (``alphaevolve``,
+        ``era_plan_rewrite``, or ``hybrid``).
 
     Returns:
       Dictionary containing ``ok``, run summary, ``best_program_path``,
@@ -906,16 +1000,15 @@ def run_evolution(
             ensemble_strategy=ensemble_strategy,
             is_resume=False,
         )
-        run_path = (
-            pathlib.Path(output_dir).expanduser()
-            if output_dir is not None
-            else _default_output_dir(task_config.name, task_path)
+        _apply_era_overrides(
+            task_config,
+            research_ideas=research_ideas,
+            selection_strategy=selection_strategy,
+            prompt_style=prompt_style,
         )
-        evo_controller = controller.EvolutionController(
-            task_config=task_config,
-            run_dir=run_path,
+        evo_controller, run_path = _execute_evolution_run(
+            task_config, task_path, output_dir
         )
-        evo_controller.run()
     except (exceptions.LocalAlphaEvolveError, ValueError) as error:
         return _sanitize_payload({"ok": False, "error": str(error)})
     return _build_evolution_response(evo_controller, run_path)
@@ -1478,35 +1571,82 @@ def _build_budget_options(
     ]
 
 
-def _build_search_options() -> list[dict[str, Any]]:
-    """Builds Round 2 ``search_and_concurrency`` options."""
+def _build_era_search_options() -> list[dict[str, Any]]:
+    """Builds the ERA PUCT and Hybrid search presets for Round 2."""
     return [
         _make_option(
-            "balanced_islands",
-            "Balanced Islands (3 islands, 1 worker)",
-            "Subscription-friendly default preserving island diversity.",
+            "hybrid_islands_puct",
+            "Hybrid Islands + ERA PUCT",
+            "Unifies 3 islands with scale-invariant ERA PUCT backtracking, "
+            "cross-branch recombination, and hybrid diff/plan-rewrite prompts.",
             {
-                "archive": {"num_islands": 3},
-                "evolution": {"max_workers": 1},
+                "archive": {
+                    "num_islands": 3,
+                    "selection_strategy": "hybrid",
+                    "puct_c": 1.0,
+                },
+                "evolution": {"max_workers": 1, "prompt_style": "hybrid"},
             },
             recommended=True,
         ),
         _make_option(
-            "parallel_islands",
-            "Parallel Islands (3 islands, 2 workers)",
-            "Runs 2 concurrent mutation/evaluation workers (great for 2 GPUs).",
+            "era_tree_search",
+            "ERA Tree Search (PUCT + Recombination)",
+            "Pure ERA Flat UCB/PUCT rank-normalized tree search with "
+            "structured explanation/plan/rewrite mutations.",
             {
-                "archive": {"num_islands": 3},
-                "evolution": {"max_workers": 2},
+                "archive": {
+                    "num_islands": 1,
+                    "selection_strategy": "puct",
+                    "puct_c": 1.0,
+                },
+                "evolution": {
+                    "max_workers": 1,
+                    "prompt_style": "era_plan_rewrite",
+                },
             },
         ),
+    ]
+
+
+def _build_classic_search_options() -> list[dict[str, Any]]:
+    """Builds classic AlphaEvolve island, parallel, and greedy presets."""
+    return [
+        _make_option(
+            "balanced_islands",
+            "Balanced Islands (3 islands, 1 worker)",
+            "Classic AlphaEvolve island softmax preserving diversity.",
+            {
+                "archive": {"num_islands": 3, "selection_strategy": "softmax"},
+                "evolution": {"max_workers": 1, "prompt_style": "alphaevolve"},
+            },
+        ),
+        _make_option(
+            "parallel_islands",
+            "Parallel Islands (3 islands, 2 workers)",
+            "Runs 2 concurrent workers with PUCT virtual-loss coordination.",
+            {
+                "archive": {"num_islands": 3, "selection_strategy": "hybrid"},
+                "evolution": {"max_workers": 2, "prompt_style": "hybrid"},
+            },
+        ),
+    ]
+
+
+def _build_specialized_search_options() -> list[dict[str, Any]]:
+    """Builds high-diversity MAP-Elites and greedy hill-climb presets."""
+    return [
         _make_option(
             "high_diversity_map_elites",
             "High-diversity MAP-Elites (5 islands, 1 worker)",
             "Broader exploration with 5 islands and higher softmax "
             "temperature (0.25).",
             {
-                "archive": {"num_islands": 5, "softmax_temperature": 0.25},
+                "archive": {
+                    "num_islands": 5,
+                    "softmax_temperature": 0.25,
+                    "selection_strategy": "softmax",
+                },
                 "evolution": {"max_workers": 1},
             },
         ),
@@ -1515,10 +1655,23 @@ def _build_search_options() -> list[dict[str, Any]]:
             "Fast Greedy Hill-Climb (1 island, 1 worker)",
             "Exploits the current elite aggressively (elite_sample_prob=0.8).",
             {
-                "archive": {"num_islands": 1, "elite_sample_prob": 0.8},
+                "archive": {
+                    "num_islands": 1,
+                    "elite_sample_prob": 0.8,
+                    "selection_strategy": "softmax",
+                },
                 "evolution": {"max_workers": 1},
             },
         ),
+    ]
+
+
+def _build_search_options() -> list[dict[str, Any]]:
+    """Builds Round 2 ``search_and_concurrency`` options."""
+    return [
+        *_build_era_search_options(),
+        *_build_classic_search_options(),
+        *_build_specialized_search_options(),
     ]
 
 
@@ -1774,6 +1927,10 @@ def _build_effective_summary(
         "target_score": validated.evolution.target_score,
         "max_stagnant_iterations": validated.evolution.max_stagnant_iterations,
         "num_islands": validated.archive.num_islands,
+        "selection_strategy": validated.archive.selection_strategy,
+        "puct_c": validated.archive.puct_c,
+        "prompt_style": validated.evolution.prompt_style,
+        "research_ideas": list(validated.research_ideas),
         "max_workers": validated.evolution.max_workers,
     }
 
@@ -1834,11 +1991,75 @@ def get_launch_questionnaire(
     )
 
 
+def _apply_direct_era_settings(
+    task_settings: dict[str, Any],
+    *,
+    research_ideas: Sequence[str] | None,
+    selection_strategy: str | None,
+    prompt_style: str | None,
+) -> None:
+    """Applies direct ERA keyword overrides onto serialized task settings."""
+    if selection_strategy is not None:
+        task_settings["archive"]["selection_strategy"] = selection_strategy
+    if prompt_style is not None:
+        task_settings["evolution"]["prompt_style"] = prompt_style
+    if research_ideas is not None:
+        task_settings["research_ideas"] = [
+            str(idea).strip() for idea in research_ideas if str(idea).strip()
+        ]
+
+
+def _validate_and_persist_task_config(
+    task_settings: Mapping[str, Any],
+    resolved_dir: pathlib.Path,
+    config_path: pathlib.Path,
+    *,
+    dry_run: bool,
+) -> config.TaskConfig:
+    """Validates task settings and atomically writes ``config.yaml``."""
+    validated = config.TaskConfig.from_dict(
+        {**task_settings, "task_dir": str(resolved_dir)}
+    )
+    if dry_run:
+        return validated
+    _atomic_write_text(
+        config_path, yaml.safe_dump(dict(task_settings), sort_keys=False)
+    )
+    return config.load_task_config(config_path)
+
+
+def _build_configure_response(
+    resolved_dir: pathlib.Path,
+    config_path: pathlib.Path,
+    validated: config.TaskConfig,
+    applied: Mapping[str, str],
+    *,
+    dry_run: bool,
+) -> dict[str, Any]:
+    """Builds the standardized response dictionary for ``configure_task``."""
+    return _sanitize_payload(
+        {
+            "ok": True,
+            "task_dir": str(resolved_dir),
+            "config_path": str(config_path),
+            "dry_run": dry_run,
+            "applied_selections": dict(applied),
+            "effective_summary": _build_effective_summary(
+                validated, resolved_dir
+            ),
+            "cli_command": f"algo-evolve run --task {resolved_dir}",
+        }
+    )
+
+
 def configure_task(
     task_dir: str,
     selections: Mapping[str, str] | None = None,
     overrides: Mapping[str, Any] | None = None,
     dry_run: bool = False,
+    research_ideas: Sequence[str] | None = None,
+    selection_strategy: str | None = None,
+    prompt_style: str | None = None,
 ) -> dict[str, Any]:
     """Applies pre-launch questionnaire selections and overrides to a task.
 
@@ -1854,6 +2075,9 @@ def configure_task(
         ``evolution.target_score``) or nested dicts to merge after selections.
       dry_run: If True, validates and returns the effective configuration
         without writing ``config.yaml`` to disk.
+      research_ideas: Optional ERA research hypotheses to save in config.
+      selection_strategy: Optional archive selection strategy override.
+      prompt_style: Optional evolution prompt style override.
 
     Returns:
       Dictionary with ``ok``, ``task_dir``, ``config_path``, ``dry_run``,
@@ -1866,38 +2090,25 @@ def configure_task(
     task_path = pathlib.Path(task_dir).expanduser()
     resolved_dir, config_path = _resolve_config_yaml_path(task_path)
     try:
-        task_settings = _load_serializable_task_settings(
+        settings = _load_serializable_task_settings(
             task_path, resolved_dir, config_path
         )
         applied = _apply_selections_and_overrides(
-            task_settings,
-            _build_option_lookup(questionnaire),
-            selections,
-            overrides,
+            settings, _build_option_lookup(questionnaire), selections, overrides
         )
-        validated = config.TaskConfig.from_dict(
-            {**task_settings, "task_dir": str(resolved_dir)}
+        _apply_direct_era_settings(
+            settings,
+            research_ideas=research_ideas,
+            selection_strategy=selection_strategy,
+            prompt_style=prompt_style,
         )
-        if not dry_run:
-            _atomic_write_text(
-                config_path, yaml.safe_dump(task_settings, sort_keys=False)
-            )
-            validated = config.load_task_config(config_path)
+        validated = _validate_and_persist_task_config(
+            settings, resolved_dir, config_path, dry_run=dry_run
+        )
     except (exceptions.LocalAlphaEvolveError, ValueError, OSError) as error:
         return _sanitize_payload({"ok": False, "error": str(error)})
-
-    return _sanitize_payload(
-        {
-            "ok": True,
-            "task_dir": str(resolved_dir),
-            "config_path": str(config_path),
-            "dry_run": dry_run,
-            "applied_selections": applied,
-            "effective_summary": _build_effective_summary(
-                validated, resolved_dir
-            ),
-            "cli_command": f"local-alphaevolve run --task {resolved_dir}",
-        }
+    return _build_configure_response(
+        resolved_dir, config_path, validated, applied, dry_run=dry_run
     )
 
 
@@ -1943,11 +2154,11 @@ def _create_mcp_app() -> Any:
             continue
         server_cls = getattr(module, attr_name, None)
         if server_cls is not None:
-            return register_tools(server_cls("local-alphaevolve"))
+            return register_tools(server_cls("algo-evolve"))
     raise exceptions.LocalAlphaEvolveError(
         "The optional `mcp` package is not installed. Install with "
         "`uv sync --extra mcp` (or `uv pip install mcp`), or use CLI mode: "
-        "`local-alphaevolve-mcp call <tool> '<json-args>'`."
+        "`algo-evolve-mcp call <tool> '<json-args>'`."
     )
 
 
@@ -1966,11 +2177,11 @@ def _usage_text() -> str:
     """Builds concise CLI usage text listing all supported MCP tools."""
     tool_lines = "\n".join(f"  {tool_name}" for tool_name in TOOLS)
     return (
-        "usage: local-alphaevolve-mcp                      "
+        "usage: algo-evolve-mcp                      "
         "(MCP stdio server)\n"
-        "       local-alphaevolve-mcp list                 "
+        "       algo-evolve-mcp list                 "
         "(list tool names)\n"
-        "       local-alphaevolve-mcp call <tool> '<json>' "
+        "       algo-evolve-mcp call <tool> '<json>' "
         "(invoke one tool)\n\n"
         f"tools:\n{tool_lines}"
     )

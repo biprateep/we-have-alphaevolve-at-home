@@ -1,5 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 local-alphaevolve contributors.
+# Inspired by Google DeepMind's alphaevolve (Copyright 2026 Google LLC,
+# Apache License 2.0).
+# Adapted in part from Google Research's ERA (Copyright 2026 Google LLC,
+# Apache License 2.0).
 
 """Evolutionary controller orchestrating sampling, mutation, and evaluation."""
 
@@ -31,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_RECENT_FAILURES = 5
 _PROMPT_RECENT_FAILURES = 2
+_MAX_PARENT_OUTCOMES = 3
 _CHECKPOINT_VERSION = 1
 
 
@@ -98,6 +103,24 @@ def _resolve_seed_path(task_config: config.TaskConfig) -> pathlib.Path:
     return seed_path
 
 
+def _parse_parent_outcomes(
+    raw_outcomes: Any,
+) -> dict[str, list[models.TraceRecord]]:
+    """Deserializes bounded per-parent sibling trace lists from a checkpoint."""
+    restored: dict[str, list[models.TraceRecord]] = {}
+    if not isinstance(raw_outcomes, Mapping):
+        return restored
+    for parent_id, raw_records in raw_outcomes.items():
+        if not isinstance(raw_records, list):
+            continue
+        restored[str(parent_id)] = [
+            models.TraceRecord.from_dict(item)
+            for item in raw_records
+            if isinstance(item, Mapping)
+        ][-_MAX_PARENT_OUTCOMES:]
+    return restored
+
+
 @dataclasses.dataclass
 class _IterationWorkItem:
     """Prepared inputs for a single evolutionary iteration."""
@@ -109,6 +132,7 @@ class _IterationWorkItem:
     prompt: str
     use_json_schema: bool
     routing_context: llm_base.RoutingContext
+    virtual_loss_applied: bool = False
 
 
 @dataclasses.dataclass
@@ -131,7 +155,8 @@ class EvolutionController:
         task_config: Task and algorithm configuration for the run.
         run_dir: Directory storing traces, checkpoints, and best programs.
         storage: Persistent storage helper managing atomic run artifacts.
-        archive: Population archive managing islands, elites, and MAP-Elites.
+        archive: Population archive managing islands, elites, MAP-Elites, and
+            ERA PUCT tree search.
         prompt_sampler: Seeded diagnostic prompt builder.
         engine: LLM mutation backend or ensemble.
         evaluator: Subprocess candidate evaluator.
@@ -164,6 +189,7 @@ class EvolutionController:
         self.prompt_sampler = prompting.PromptSampler(
             seed=task_config.evolution.seed,
             evolve_entire_file=task_config.evolution.evolve_entire_file,
+            prompt_style=task_config.evolution.prompt_style,
         )
         self.engine = (
             engine
@@ -186,10 +212,15 @@ class EvolutionController:
                 task_dir=task_dir,
             )
         )
+        self._init_runtime_state()
 
+    def _init_runtime_state(self) -> None:
+        """Initializes mutable run tracking counters and bounded memories."""
         self._seed_initialized = False
         self._next_iteration = 1
         self._recent_failures: list[models.TraceRecord] = []
+        self._parent_outcomes: dict[str, list[models.TraceRecord]] = {}
+        self._tried_ideas_count = 0
         self._stats: dict[str, int] = _default_stats()
         self._stagnant_iterations = 0
         self._recent_failure_streak = 0
@@ -312,6 +343,9 @@ class EvolutionController:
             self.prompt_sampler = prompting.PromptSampler.from_state(
                 prompt_state
             )
+            self.prompt_sampler.prompt_style = (
+                self.task_config.evolution.prompt_style
+            )
         elif isinstance(prompt_state, list):
             self.prompt_sampler.set_rng_state(prompt_state)
 
@@ -319,6 +353,13 @@ class EvolutionController:
         if isinstance(engine_state, Mapping):
             self.engine.load_state(engine_state)
 
+        self._restore_counters_and_memory(checkpoint)
+
+    def _restore_counters_and_memory(
+        self,
+        checkpoint: Mapping[str, Any],
+    ) -> None:
+        """Restores scalar counters, failures, sibling outcomes, and stats."""
         self._seed_initialized = bool(checkpoint.get("seed_initialized", True))
         self._next_iteration = int(checkpoint.get("next_iteration", 1))
         self._stagnant_iterations = int(
@@ -327,6 +368,7 @@ class EvolutionController:
         self._recent_failure_streak = int(
             checkpoint.get("recent_failure_streak", 0)
         )
+        self._tried_ideas_count = int(checkpoint.get("tried_ideas_count", 0))
         self._elapsed_wall_time_seconds = float(
             checkpoint.get("elapsed_wall_time_seconds", 0.0)
         )
@@ -341,6 +383,9 @@ class EvolutionController:
             for item in raw_failures
             if isinstance(item, Mapping)
         ][-_MAX_RECENT_FAILURES:]
+        self._parent_outcomes = _parse_parent_outcomes(
+            checkpoint.get("parent_outcomes")
+        )
 
         loaded_stats = _default_stats()
         raw_stats = checkpoint.get("stats", {})
@@ -358,15 +403,55 @@ class EvolutionController:
             )
         return self.task_config.llm.use_json_schema
 
+    def _resolve_prompt_style(self, iteration: int) -> str:
+        """Resolves the effective prompt style for ``iteration``."""
+        evo_cfg = self.task_config.evolution
+        if evo_cfg.prompt_style != "hybrid":
+            return evo_cfg.prompt_style
+        is_frontier_step = (
+            evo_cfg.frontier_cadence > 0
+            and iteration > 0
+            and iteration % evo_cfg.frontier_cadence == 0
+        )
+        if (
+            self._stagnant_iterations >= evo_cfg.stagnation_escalation_steps
+            or is_frontier_step
+        ):
+            return "era_plan_rewrite"
+        return "alphaevolve"
+
+    def _select_research_idea(self, iteration: int) -> str | None:
+        """Selects and consumes the next untried research idea when due."""
+        ideas = self.task_config.research_ideas
+        if self._tried_ideas_count >= len(ideas):
+            return None
+        evo_cfg = self.task_config.evolution
+        should_assign = (
+            iteration <= len(ideas)
+            or self._stagnant_iterations >= evo_cfg.stagnation_escalation_steps
+        )
+        if not should_assign:
+            return None
+        idea = ideas[self._tried_ideas_count]
+        self._tried_ideas_count += 1
+        return idea
+
     def _save_checkpoint(self) -> None:
         """Atomically writes the current controller state to checkpoint.json."""
         self._elapsed_wall_time_seconds = self._current_elapsed_seconds()
+        serialized_outcomes = {
+            parent_id: [
+                record.to_dict() for record in records[-_MAX_PARENT_OUTCOMES:]
+            ]
+            for parent_id, records in self._parent_outcomes.items()
+        }
         state: dict[str, Any] = {
             "version": _CHECKPOINT_VERSION,
             "seed_initialized": self._seed_initialized,
             "next_iteration": self._next_iteration,
             "stagnant_iterations": self._stagnant_iterations,
             "recent_failure_streak": self._recent_failure_streak,
+            "tried_ideas_count": self._tried_ideas_count,
             "elapsed_wall_time_seconds": self._elapsed_wall_time_seconds,
             "stop_reason": self._stop_reason,
             "archive_state": self.archive.to_state(),
@@ -376,6 +461,7 @@ class EvolutionController:
                 record.to_dict()
                 for record in self._recent_failures[-_MAX_RECENT_FAILURES:]
             ],
+            "parent_outcomes": serialized_outcomes,
             "stats": dict(self._stats),
         }
         self.storage.save_checkpoint(state)
@@ -388,16 +474,26 @@ class EvolutionController:
                 -_MAX_RECENT_FAILURES:
             ]
 
-    def _initialize_seed(self) -> None:
-        """Evaluates and registers the seed program for a fresh run."""
-        seed_path = _resolve_seed_path(self.task_config)
-        seed_code = seed_path.read_text(encoding="utf-8")
-        self.storage.save_task_config(self.task_config)
+    def _record_parent_outcome(
+        self,
+        parent_id: str | None,
+        record: models.TraceRecord,
+    ) -> None:
+        """Appends a sibling outcome trace for ``parent_id``, capped to 3."""
+        if parent_id is None:
+            return
+        history = self._parent_outcomes.setdefault(parent_id, [])
+        history.append(record)
+        if len(history) > _MAX_PARENT_OUTCOMES:
+            self._parent_outcomes[parent_id] = history[-_MAX_PARENT_OUTCOMES:]
 
-        logger.info("Evaluating seed program from %s", seed_path)
-        seed_eval = self.evaluator.evaluate(seed_code, worker_index=0)
-        timestamp = _utc_now_iso()
-
+    def _build_seed_artifacts(
+        self,
+        seed_code: str,
+        seed_eval: models.EvalResult,
+        timestamp: str,
+    ) -> tuple[models.ProgramCandidate, models.TraceRecord]:
+        """Creates the initial seed candidate and trace record."""
         seed_candidate = models.ProgramCandidate(
             program_id="seed",
             code=seed_code,
@@ -410,9 +506,6 @@ class EvolutionController:
             engine_name="seed",
             created_at=timestamp,
         )
-        self.archive.add(seed_candidate)
-
-        self.storage.save_best_program(seed_code)
         trace = models.TraceRecord(
             iteration=0,
             status="seed",
@@ -428,6 +521,21 @@ class EvolutionController:
             error=seed_eval.error,
             timestamp=timestamp,
         )
+        return (seed_candidate, trace)
+
+    def _initialize_seed(self) -> None:
+        """Evaluates and registers the seed program for a fresh run."""
+        seed_path = _resolve_seed_path(self.task_config)
+        seed_code = seed_path.read_text(encoding="utf-8")
+        self.storage.save_task_config(self.task_config)
+
+        logger.info("Evaluating seed program from %s", seed_path)
+        seed_eval = self.evaluator.evaluate(seed_code, worker_index=0)
+        seed_candidate, trace = self._build_seed_artifacts(
+            seed_code, seed_eval, _utc_now_iso()
+        )
+        self.archive.add(seed_candidate)
+        self.storage.save_best_program(seed_code)
         self.storage.append_trace(trace)
         if not seed_eval.passed:
             self._record_failure(trace)
@@ -455,6 +563,14 @@ class EvolutionController:
         parent, inspirations, island_id = (
             self.archive.sample_parent_and_inspirations()
         )
+        virtual_loss_applied = False
+        if self.task_config.evolution.max_workers > 1:
+            self.archive.apply_virtual_loss(parent.program_id)
+            virtual_loss_applied = True
+
+        sibling_outcomes = self._parent_outcomes.get(parent.program_id, [])
+        research_idea = self._select_research_idea(iteration)
+        effective_prompt_style = self._resolve_prompt_style(iteration)
         use_json_schema = self._should_use_json_schema()
         prompt = self.prompt_sampler.build_prompt(
             problem_description=self.task_config.problem_description,
@@ -462,6 +578,9 @@ class EvolutionController:
             inspirations=inspirations,
             use_json_schema=use_json_schema,
             recent_failures=self._recent_failures[-_PROMPT_RECENT_FAILURES:],
+            sibling_outcomes=sibling_outcomes,
+            research_idea=research_idea,
+            prompt_style_override=effective_prompt_style,
         )
         routing_context = llm_base.RoutingContext(
             iteration=iteration,
@@ -477,47 +596,34 @@ class EvolutionController:
             prompt=prompt,
             use_json_schema=use_json_schema,
             routing_context=routing_context,
+            virtual_loss_applied=virtual_loss_applied,
         )
 
-    def _execute_work_item(
+    def _log_llm_call(
         self,
         work_item: _IterationWorkItem,
+        payload: models.MutationPayload | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Persists a single LLM request/response log entry."""
+        record: dict[str, Any] = {
+            "iteration": work_item.iteration,
+            "parent_id": work_item.parent.program_id,
+            "island_id": work_item.island_id,
+            "prompt": work_item.prompt,
+        }
+        if payload is not None:
+            record["response"] = payload.to_dict()
+        if error is not None:
+            record["error"] = error
+        self.storage.save_llm_call_log(work_item.iteration, record)
+
+    def _apply_and_evaluate(
+        self,
+        work_item: _IterationWorkItem,
+        payload: models.MutationPayload,
     ) -> _IterationOutcome:
-        """Runs LLM generation, patching, syntax validation, and evaluation."""
-        self.engine.set_routing_context(work_item.routing_context)
-        try:
-            payload = self.engine.generate(
-                work_item.prompt,
-                use_json_schema=work_item.use_json_schema,
-            )
-        except exceptions.LLMBackendError as exc:
-            self.storage.save_llm_call_log(
-                work_item.iteration,
-                {
-                    "iteration": work_item.iteration,
-                    "parent_id": work_item.parent.program_id,
-                    "island_id": work_item.island_id,
-                    "prompt": work_item.prompt,
-                    "error": str(exc),
-                },
-            )
-            return _IterationOutcome(
-                work_item=work_item,
-                status="llm_error",
-                error=str(exc),
-            )
-
-        self.storage.save_llm_call_log(
-            work_item.iteration,
-            {
-                "iteration": work_item.iteration,
-                "parent_id": work_item.parent.program_id,
-                "island_id": work_item.island_id,
-                "prompt": work_item.prompt,
-                "response": payload.to_dict(),
-            },
-        )
-
+        """Applies a mutation payload, validates syntax, and runs evaluator."""
         try:
             mutated_code, diff_applied = patching.apply_mutation(
                 work_item.parent.code,
@@ -553,152 +659,184 @@ class EvolutionController:
             error=eval_result.error,
         )
 
-    def _commit_outcome(self, outcome: _IterationOutcome) -> None:
-        """Commits an iteration outcome to archive, traces, and checkpoint."""
+    def _execute_work_item(
+        self,
+        work_item: _IterationWorkItem,
+    ) -> _IterationOutcome:
+        """Runs LLM generation, patching, syntax validation, and evaluation."""
+        self.engine.set_routing_context(work_item.routing_context)
+        try:
+            payload = self.engine.generate(
+                work_item.prompt,
+                use_json_schema=work_item.use_json_schema,
+            )
+        except exceptions.LLMBackendError as exc:
+            self._log_llm_call(work_item, error=str(exc))
+            return _IterationOutcome(
+                work_item=work_item,
+                status="llm_error",
+                error=str(exc),
+            )
+
+        self._log_llm_call(work_item, payload=payload)
+        return self._apply_and_evaluate(work_item, payload)
+
+    def _commit_llm_error(
+        self,
+        outcome: _IterationOutcome,
+        engine_name: str,
+        timestamp: str,
+    ) -> None:
+        """Commits an iteration that failed during LLM generation."""
         work_item = outcome.work_item
         iteration = work_item.iteration
-        timestamp = _utc_now_iso()
-        payload = outcome.payload
-        engine_name = (
-            payload.engine_name
-            if payload is not None and payload.engine_name
-            else self.engine.name
+        self._stats["llm_errors"] += 1
+        self._stagnant_iterations += 1
+        self._recent_failure_streak += 1
+        trace = models.TraceRecord(
+            iteration=iteration,
+            status="llm_error",
+            parent_id=work_item.parent.program_id,
+            candidate_id=None,
+            island_id=work_item.island_id,
+            engine_name=engine_name,
+            prompt=work_item.prompt,
+            raw_response="",
+            rationale="",
+            diff_applied="",
+            eval_result=None,
+            error=outcome.error,
+            timestamp=timestamp,
         )
-        raw_response = payload.raw_text if payload is not None else ""
-        rationale = payload.rationale if payload is not None else ""
-
-        if outcome.status == "llm_error":
-            self._stats["llm_errors"] += 1
-            self._stagnant_iterations += 1
-            self._recent_failure_streak += 1
-            trace = models.TraceRecord(
-                iteration=iteration,
-                status="llm_error",
-                parent_id=work_item.parent.program_id,
-                candidate_id=None,
-                island_id=work_item.island_id,
-                engine_name=engine_name,
-                prompt=work_item.prompt,
-                raw_response="",
-                rationale="",
-                diff_applied="",
-                eval_result=None,
-                error=outcome.error,
-                timestamp=timestamp,
-            )
-            self._record_failure(trace)
-            self.storage.append_trace(trace)
-            self._next_iteration = iteration + 1
-            self._save_checkpoint()
-            logger.warning(
-                "Iteration %d failed with LLM error: %s",
-                iteration,
-                outcome.error,
-            )
-            return
-
-        if outcome.status in ("syntax_error", "patch_error"):
-            stat_key = (
-                "syntax_errors"
-                if outcome.status == "syntax_error"
-                else "patch_errors"
-            )
-            self._stats[stat_key] += 1
-            self._stagnant_iterations += 1
-            self._recent_failure_streak += 1
-            self.engine.record_outcome(engine_name, 0.0)
-            trace = models.TraceRecord(
-                iteration=iteration,
-                status=outcome.status,
-                parent_id=work_item.parent.program_id,
-                candidate_id=None,
-                island_id=work_item.island_id,
-                engine_name=engine_name,
-                prompt=work_item.prompt,
-                raw_response=raw_response,
-                rationale=rationale,
-                diff_applied="",
-                eval_result=None,
-                error=outcome.error,
-                timestamp=timestamp,
-            )
-            self._record_failure(trace)
-            self.storage.append_trace(trace)
-            self._next_iteration = iteration + 1
-            self._save_checkpoint()
-            logger.info(
-                "Iteration %d rejected (%s): %s",
-                iteration,
-                outcome.status,
-                outcome.error,
-            )
-            return
-
-        eval_result = outcome.eval_result
-        mutated_code = outcome.mutated_code
-        if eval_result is None or mutated_code is None:
-            raise RuntimeError(
-                f"Iteration {iteration} missing evaluation result or code."
-            )
-
-        self._stats["evaluated"] += 1
-        previous_best = self.archive.get_best()
-        previous_best_score = (
-            previous_best.eval_result.score
-            if previous_best is not None
-            else float("-inf")
+        self._record_failure(trace)
+        self.storage.append_trace(trace)
+        self._next_iteration = iteration + 1
+        self._save_checkpoint()
+        logger.warning(
+            "Iteration %d failed with LLM error: %s",
+            iteration,
+            outcome.error,
         )
-        reward = _compute_reward(
-            eval_result=eval_result,
-            parent_score=work_item.parent.eval_result.score,
-            best_score=previous_best_score,
+
+    def _commit_patch_or_syntax_error(
+        self,
+        outcome: _IterationOutcome,
+        engine_name: str,
+        raw_response: str,
+        rationale: str,
+        timestamp: str,
+    ) -> None:
+        """Commits an iteration rejected due to patch or syntax errors."""
+        work_item = outcome.work_item
+        iteration = work_item.iteration
+        parent_id = work_item.parent.program_id
+        stat_key = (
+            "syntax_errors"
+            if outcome.status == "syntax_error"
+            else "patch_errors"
         )
-        self.engine.record_outcome(engine_name, reward)
+        self._stats[stat_key] += 1
+        self._stagnant_iterations += 1
+        self._recent_failure_streak += 1
+        self.engine.record_outcome(engine_name, 0.0)
+        self.archive.record_failed_expansion(parent_id)
+        trace = models.TraceRecord(
+            iteration=iteration,
+            status=outcome.status,
+            parent_id=parent_id,
+            candidate_id=None,
+            island_id=work_item.island_id,
+            engine_name=engine_name,
+            prompt=work_item.prompt,
+            raw_response=raw_response,
+            rationale=rationale,
+            diff_applied="",
+            eval_result=None,
+            error=outcome.error,
+            timestamp=timestamp,
+        )
+        self._record_failure(trace)
+        self._record_parent_outcome(parent_id, trace)
+        self.storage.append_trace(trace)
+        self._next_iteration = iteration + 1
+        self._save_checkpoint()
+        logger.info(
+            "Iteration %d rejected (%s): %s",
+            iteration,
+            outcome.status,
+            outcome.error,
+        )
 
-        candidate_id: str | None = None
-        if eval_result.passed:
-            self._recent_failure_streak = 0
-            improved_global_best = math.isfinite(eval_result.score) and (
-                not math.isfinite(previous_best_score)
-                or eval_result.score > previous_best_score
-            )
-            if improved_global_best:
-                self._stagnant_iterations = 0
-            else:
-                self._stagnant_iterations += 1
-
-            candidate_id = f"cand_{iteration:05d}"
-            candidate = models.ProgramCandidate(
-                program_id=candidate_id,
-                code=mutated_code,
-                eval_result=eval_result,
-                parent_id=work_item.parent.program_id,
-                island_id=work_item.island_id,
-                generation=work_item.parent.generation + 1,
-                iteration=iteration,
-                rationale=rationale,
-                engine_name=engine_name,
-                created_at=timestamp,
-            )
-            accepted = self.archive.add(candidate)
-            if accepted:
-                self._stats["accepted"] += 1
-            final_status = "accepted" if accepted else "duplicate"
-
-            current_best = self.archive.get_best()
-            if (
-                current_best is not None
-                and current_best.program_id == candidate_id
-            ):
-                self.storage.save_best_program(current_best.code)
-        else:
+    def _register_evaluated_candidate(
+        self,
+        work_item: _IterationWorkItem,
+        eval_result: models.EvalResult,
+        mutated_code: str,
+        previous_best_score: float,
+        rationale: str,
+        engine_name: str,
+        timestamp: str,
+    ) -> tuple[str, str | None]:
+        """Registers a passed or failed evaluated candidate in the archive."""
+        if not eval_result.passed:
             self._stats["failed_eval"] += 1
             self._stagnant_iterations += 1
             self._recent_failure_streak += 1
-            final_status = "eval_failed"
+            self.archive.record_failed_expansion(work_item.parent.program_id)
+            return ("eval_failed", None)
 
+        self._recent_failure_streak = 0
+        improved_global_best = math.isfinite(eval_result.score) and (
+            not math.isfinite(previous_best_score)
+            or eval_result.score > previous_best_score
+        )
+        if improved_global_best:
+            self._stagnant_iterations = 0
+        else:
+            self._stagnant_iterations += 1
+
+        candidate_id = f"cand_{work_item.iteration:05d}"
+        candidate = models.ProgramCandidate(
+            program_id=candidate_id,
+            code=mutated_code,
+            eval_result=eval_result,
+            parent_id=work_item.parent.program_id,
+            island_id=work_item.island_id,
+            generation=work_item.parent.generation + 1,
+            iteration=work_item.iteration,
+            rationale=rationale,
+            engine_name=engine_name,
+            created_at=timestamp,
+        )
+        accepted = self.archive.add(candidate)
+        if accepted:
+            self._stats["accepted"] += 1
+        final_status = "accepted" if accepted else "duplicate"
+
+        current_best = self.archive.get_best()
+        if current_best is not None and current_best.program_id == candidate_id:
+            self.storage.save_best_program(current_best.code)
+        return (final_status, candidate_id)
+
+    def _persist_evaluated_trace(
+        self,
+        outcome: _IterationOutcome,
+        final_status: str,
+        candidate_id: str | None,
+        engine_name: str,
+        raw_response: str,
+        rationale: str,
+        timestamp: str,
+    ) -> None:
+        """Records sibling/failure memory, appends trace, and checkpoints."""
+        work_item = outcome.work_item
+        eval_result = outcome.eval_result
+        if eval_result is None:
+            raise RuntimeError(
+                f"Iteration {work_item.iteration} missing evaluation result."
+            )
         trace = models.TraceRecord(
-            iteration=iteration,
+            iteration=work_item.iteration,
             status=final_status,
             parent_id=work_item.parent.program_id,
             candidate_id=candidate_id,
@@ -712,18 +850,98 @@ class EvolutionController:
             error=eval_result.error,
             timestamp=timestamp,
         )
+        self._record_parent_outcome(work_item.parent.program_id, trace)
         if not eval_result.passed:
             self._record_failure(trace)
         self.storage.append_trace(trace)
-        self._next_iteration = iteration + 1
+        self._next_iteration = work_item.iteration + 1
         self._save_checkpoint()
         logger.info(
             "Iteration %d [%s]: score=%.6f parent=%s engine=%s",
-            iteration,
+            work_item.iteration,
             final_status,
             eval_result.score,
             work_item.parent.program_id,
             engine_name,
+        )
+
+    def _commit_evaluated(
+        self,
+        outcome: _IterationOutcome,
+        engine_name: str,
+        raw_response: str,
+        rationale: str,
+        timestamp: str,
+    ) -> None:
+        """Commits an evaluated candidate outcome, trace, and checkpoint."""
+        work_item = outcome.work_item
+        eval_result = outcome.eval_result
+        mutated_code = outcome.mutated_code
+        if eval_result is None or mutated_code is None:
+            raise RuntimeError(
+                f"Iteration {work_item.iteration} missing eval result or code."
+            )
+
+        self._stats["evaluated"] += 1
+        prev_best = self.archive.get_best()
+        prev_best_score = (
+            prev_best.eval_result.score
+            if prev_best is not None
+            else float("-inf")
+        )
+        reward = _compute_reward(
+            eval_result,
+            work_item.parent.eval_result.score,
+            prev_best_score,
+        )
+        self.engine.record_outcome(engine_name, reward)
+
+        final_status, candidate_id = self._register_evaluated_candidate(
+            work_item,
+            eval_result,
+            mutated_code,
+            prev_best_score,
+            rationale,
+            engine_name,
+            timestamp,
+        )
+        self._persist_evaluated_trace(
+            outcome,
+            final_status,
+            candidate_id,
+            engine_name,
+            raw_response,
+            rationale,
+            timestamp,
+        )
+
+    def _commit_outcome(self, outcome: _IterationOutcome) -> None:
+        """Commits an iteration outcome to archive, traces, and checkpoint."""
+        work_item = outcome.work_item
+        if work_item.virtual_loss_applied:
+            self.archive.revert_virtual_loss(work_item.parent.program_id)
+            work_item.virtual_loss_applied = False
+
+        timestamp = _utc_now_iso()
+        payload = outcome.payload
+        engine_name = (
+            payload.engine_name
+            if payload is not None and payload.engine_name
+            else self.engine.name
+        )
+        raw_response = payload.raw_text if payload is not None else ""
+        rationale = payload.rationale if payload is not None else ""
+
+        if outcome.status == "llm_error":
+            self._commit_llm_error(outcome, engine_name, timestamp)
+            return
+        if outcome.status in ("syntax_error", "patch_error"):
+            self._commit_patch_or_syntax_error(
+                outcome, engine_name, raw_response, rationale, timestamp
+            )
+            return
+        self._commit_evaluated(
+            outcome, engine_name, raw_response, rationale, timestamp
         )
 
     def _check_stop_reason(
@@ -759,6 +977,93 @@ class EvolutionController:
             return "max_wall_time"
         return None
 
+    def _resolve_target_iterations(
+        self,
+        additional_iterations: int | None,
+    ) -> int | None:
+        """Resolves the target iteration count and updates config when added."""
+        if additional_iterations is None:
+            return self.task_config.evolution.max_iterations
+        if additional_iterations < 0:
+            raise ValueError(
+                "additional_iterations must be non-negative: "
+                f"{additional_iterations=}"
+            )
+        next_target = self.completed_iterations + additional_iterations
+        current_max = self.task_config.evolution.max_iterations
+        self.task_config.evolution.max_iterations = (
+            max(current_max, next_target)
+            if current_max is not None
+            else next_target
+        )
+        self.storage.save_task_config(self.task_config)
+        return next_target
+
+    def _run_sequential(self, target_iterations: int | None) -> None:
+        """Executes single-worker iterations until a stop condition fires."""
+        while True:
+            reason = self._check_stop_reason(target_iterations)
+            if reason is not None:
+                self._stop_reason = reason
+                return
+            work_item = self._prepare_work_item(
+                iteration=self._next_iteration,
+                worker_index=0,
+            )
+            outcome = self._execute_work_item(work_item)
+            self._commit_outcome(outcome)
+
+    def _run_parallel(
+        self,
+        target_iterations: int | None,
+        max_workers: int,
+    ) -> None:
+        """Executes multi-worker batches with PUCT virtual-loss cleanup."""
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=max_workers,
+        ) as executor:
+            while True:
+                reason = self._check_stop_reason(target_iterations)
+                if reason is not None:
+                    self._stop_reason = reason
+                    return
+                if target_iterations is None:
+                    batch_size = max_workers
+                else:
+                    remaining = target_iterations - self._next_iteration + 1
+                    batch_size = min(max_workers, remaining)
+                batch_items = [
+                    self._prepare_work_item(
+                        iteration=self._next_iteration + offset,
+                        worker_index=offset,
+                    )
+                    for offset in range(batch_size)
+                ]
+                try:
+                    futures = [
+                        executor.submit(self._execute_work_item, item)
+                        for item in batch_items
+                    ]
+                    for future in futures:
+                        self._commit_outcome(future.result())
+                finally:
+                    for item in batch_items:
+                        if item.virtual_loss_applied:
+                            self.archive.revert_virtual_loss(
+                                item.parent.program_id
+                            )
+                            item.virtual_loss_applied = False
+
+    def _install_stop_signals(self) -> tuple[bool, Any, Any]:
+        """Installs graceful SIGINT/SIGTERM handlers on the main thread."""
+        if threading.current_thread() is not threading.main_thread():
+            return (False, None, None)
+        prev_sigint = signal.getsignal(signal.SIGINT)
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGINT, self._handle_stop_signal)
+        signal.signal(signal.SIGTERM, self._handle_stop_signal)
+        return (True, prev_sigint, prev_sigterm)
+
     def run(
         self,
         additional_iterations: int | None = None,
@@ -786,83 +1091,22 @@ class EvolutionController:
             else:
                 self._initialize_seed()
 
-        completed = self.completed_iterations
-        if additional_iterations is not None:
-            if additional_iterations < 0:
-                raise ValueError(
-                    "additional_iterations must be non-negative: "
-                    f"{additional_iterations=}"
-                )
-            next_target = completed + additional_iterations
-            target_iterations: int | None = next_target
-            current_max = self.task_config.evolution.max_iterations
-            self.task_config.evolution.max_iterations = (
-                max(current_max, next_target)
-                if current_max is not None
-                else next_target
-            )
-            self.storage.save_task_config(self.task_config)
-        else:
-            target_iterations = self.task_config.evolution.max_iterations
-
+        target_iterations = self._resolve_target_iterations(
+            additional_iterations
+        )
         self._stop_requested = False
         self._stop_reason = None
         self._run_base_elapsed = self._elapsed_wall_time_seconds
         self._run_start_monotonic = time.monotonic()
-
-        installed_signals = False
-        prev_sigint: Any = None
-        prev_sigterm: Any = None
-        if threading.current_thread() is threading.main_thread():
-            prev_sigint = signal.getsignal(signal.SIGINT)
-            prev_sigterm = signal.getsignal(signal.SIGTERM)
-            signal.signal(signal.SIGINT, self._handle_stop_signal)
-            signal.signal(signal.SIGTERM, self._handle_stop_signal)
-            installed_signals = True
-
+        installed_signals, prev_sigint, prev_sigterm = (
+            self._install_stop_signals()
+        )
         try:
             max_workers = max(1, self.task_config.evolution.max_workers)
             if max_workers == 1:
-                while True:
-                    reason = self._check_stop_reason(target_iterations)
-                    if reason is not None:
-                        self._stop_reason = reason
-                        break
-                    work_item = self._prepare_work_item(
-                        iteration=self._next_iteration,
-                        worker_index=0,
-                    )
-                    outcome = self._execute_work_item(work_item)
-                    self._commit_outcome(outcome)
+                self._run_sequential(target_iterations)
             else:
-                with concurrent.futures.ThreadPoolExecutor(
-                    max_workers=max_workers,
-                ) as executor:
-                    while True:
-                        reason = self._check_stop_reason(target_iterations)
-                        if reason is not None:
-                            self._stop_reason = reason
-                            break
-                        if target_iterations is None:
-                            batch_size = max_workers
-                        else:
-                            remaining = (
-                                target_iterations - self._next_iteration + 1
-                            )
-                            batch_size = min(max_workers, remaining)
-                        batch_items = [
-                            self._prepare_work_item(
-                                iteration=self._next_iteration + offset,
-                                worker_index=offset,
-                            )
-                            for offset in range(batch_size)
-                        ]
-                        futures = [
-                            executor.submit(self._execute_work_item, item)
-                            for item in batch_items
-                        ]
-                        for future in futures:
-                            self._commit_outcome(future.result())
+                self._run_parallel(target_iterations, max_workers)
             self._save_checkpoint()
         finally:
             self._elapsed_wall_time_seconds = self._current_elapsed_seconds()

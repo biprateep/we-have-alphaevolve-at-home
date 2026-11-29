@@ -16,4 +16,4 @@
 
 """Local CLI-first evolutionary coding agent inspired by AlphaEvolve."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

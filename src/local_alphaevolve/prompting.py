@@ -2,13 +2,16 @@
 # Copyright 2026 local-alphaevolve contributors.
 # Inspired by Google DeepMind's alphaevolve (Copyright 2026 Google LLC,
 # Apache License 2.0).
+# Adapted in part from Google Research's ERA (Copyright 2026 Google LLC,
+# Apache License 2.0).
 
-"""Diagnostic mutation prompt builder with seeded stochastic strategies.
+"""Diagnostic mutation prompt builder with AlphaEvolve and ERA strategies.
 
 Constructs prompts that instruct CLI or HTTP LLMs to act strictly as pure
 text/code mutators without calling tools or touching files on disk, while
-surfacing parent diagnostics, diverse inspiration programs, and compact recent
-failure summaries.
+surfacing parent diagnostics, diverse cross-branch inspiration programs,
+sibling outcome memory, domain research hypotheses, and either surgical
+SEARCH/REPLACE or ERA ``<explanation>``/``<plan>``/``<rewrite>`` output rules.
 """
 
 from collections.abc import Mapping, Sequence
@@ -23,7 +26,9 @@ from local_alphaevolve import patching
 _MAX_DIAGNOSTICS_PROMPT_CHARS = 2500
 _MAX_RATIONALE_PROMPT_CHARS = 400
 _MAX_RECENT_FAILURES = 2
+_MAX_SIBLING_OUTCOMES = 3
 _MAX_FAILURE_REASON_CHARS = 300
+_VALID_PROMPT_STYLES = frozenset({"alphaevolve", "era_plan_rewrite", "hybrid"})
 
 _TASK_INSTRUCTIONS: tuple[tuple[str, float], ...] = (
     (
@@ -171,14 +176,39 @@ def _render_system_preamble() -> str:
     )
 
 
+def _format_inspiration_entry(
+    index: int,
+    candidate: models.ProgramCandidate,
+    mutable_code: str,
+) -> str:
+    """Formats a single inspiration candidate section."""
+    lines = [
+        f"## Inspiration {index} (id={candidate.program_id})",
+        f"- Score: {_format_score(candidate.eval_result.score)}",
+        f"- Metrics: {_format_metrics(candidate.eval_result.metrics)}",
+    ]
+    if candidate.rationale.strip():
+        rationale = _truncate_text(
+            candidate.rationale,
+            _MAX_RATIONALE_PROMPT_CHARS,
+        )
+        lines.append(f"- Rationale: {rationale}")
+    lines.append("```python")
+    lines.append(mutable_code.rstrip())
+    lines.append("```")
+    return "\n".join(lines)
+
+
 def _render_inspirations(
+    parent: models.ProgramCandidate,
     parent_mutable: str,
     inspirations: Sequence[models.ProgramCandidate],
     evolve_entire_file: bool,
-) -> str:
-    """Renders deduplicated inspiration programs for prompt context."""
+) -> tuple[str, bool]:
+    """Renders deduplicated inspirations and flags non-ancestor branches."""
     seen_blocks = {parent_mutable.strip()}
     rendered: list[str] = []
+    has_cross_branch = False
     for candidate in inspirations:
         mutable_code = _safe_mutable_code(
             candidate.code,
@@ -188,32 +218,26 @@ def _render_inspirations(
         if key in seen_blocks:
             continue
         seen_blocks.add(key)
-        index = len(rendered) + 1
-        lines = [
-            f"## Inspiration {index} (id={candidate.program_id})",
-            f"- Score: {_format_score(candidate.eval_result.score)}",
-            f"- Metrics: {_format_metrics(candidate.eval_result.metrics)}",
-        ]
-        if candidate.rationale.strip():
-            rationale = _truncate_text(
-                candidate.rationale,
-                _MAX_RATIONALE_PROMPT_CHARS,
+        if candidate.program_id not in {parent.program_id, parent.parent_id}:
+            has_cross_branch = True
+        rendered.append(
+            _format_inspiration_entry(
+                len(rendered) + 1,
+                candidate,
+                mutable_code,
             )
-            lines.append(f"- Rationale: {rationale}")
-        lines.append("```python")
-        lines.append(mutable_code.rstrip())
-        lines.append("```")
-        rendered.append("\n".join(lines))
+        )
 
     if not rendered:
-        return ""
+        return ("", False)
     body = "\n\n".join(rendered)
-    return (
+    section = (
         "# Prior Inspiration Programs\n"
         "These previously discovered programs illustrate alternative "
         "approaches:\n\n"
         f"{body}"
     )
+    return (section, has_cross_branch)
 
 
 def _render_parent(
@@ -256,6 +280,27 @@ def _render_parent(
     return "\n".join(lines)
 
 
+def _extract_failure_reason(record: models.TraceRecord) -> str:
+    """Extracts a concise diagnostic reason from a failed trace record."""
+    reason = record.error or ""
+    if (
+        not reason
+        and record.eval_result is not None
+        and record.eval_result.error
+    ):
+        reason = record.eval_result.error
+    if (
+        not reason
+        and record.eval_result is not None
+        and record.eval_result.diagnostics
+    ):
+        reason = record.eval_result.diagnostics
+    return _truncate_text(
+        reason or "evaluation failed",
+        _MAX_FAILURE_REASON_CHARS,
+    )
+
+
 def _render_recent_failures(
     recent_failures: Sequence[models.TraceRecord] | None,
 ) -> str:
@@ -265,23 +310,7 @@ def _render_recent_failures(
     selected = list(recent_failures[-_MAX_RECENT_FAILURES:])
     items: list[str] = []
     for record in selected:
-        reason = record.error or ""
-        if (
-            not reason
-            and record.eval_result is not None
-            and record.eval_result.error
-        ):
-            reason = record.eval_result.error
-        if (
-            not reason
-            and record.eval_result is not None
-            and record.eval_result.diagnostics
-        ):
-            reason = record.eval_result.diagnostics
-        reason_text = _truncate_text(
-            reason or "evaluation failed",
-            _MAX_FAILURE_REASON_CHARS,
-        )
+        reason_text = _extract_failure_reason(record)
         summary = f"- Iteration {record.iteration} ({record.status}): "
         if record.rationale.strip():
             rationale = _truncate_text(record.rationale, 160)
@@ -291,6 +320,52 @@ def _render_recent_failures(
         items.append(summary)
     joined = "\n".join(items)
     return f"# Recent Failed Attempts (Avoid Repeating)\n{joined}"
+
+
+def _render_sibling_outcomes(
+    sibling_outcomes: Sequence[models.TraceRecord] | None,
+) -> str:
+    """Formats prior attempts branched directly from the current parent."""
+    if not sibling_outcomes:
+        return ""
+    selected = list(sibling_outcomes[-_MAX_SIBLING_OUTCOMES:])
+    items: list[str] = []
+    for record in selected:
+        if (
+            record.eval_result is not None
+            and record.eval_result.passed
+            and math.isfinite(record.eval_result.score)
+        ):
+            outcome = f"score={_format_score(record.eval_result.score)}"
+        else:
+            outcome = f"error={_extract_failure_reason(record)}"
+        idea = (
+            _truncate_text(record.rationale, 160)
+            if record.rationale.strip()
+            else "(no rationale)"
+        )
+        items.append(
+            f"- Iter {record.iteration} ({record.status}): {idea} -> {outcome}"
+        )
+    joined = "\n".join(items)
+    return (
+        "# Prior Attempts From This Exact Parent\n"
+        "Do NOT repeat these already-tried modifications; try a genuinely "
+        "different improvement:\n"
+        f"{joined}"
+    )
+
+
+def _render_research_idea(research_idea: str | None) -> str:
+    """Formats an optional domain hypothesis to explore on this iteration."""
+    if research_idea is None or not research_idea.strip():
+        return ""
+    return (
+        "# Research Hypothesis to Explore\n"
+        "Incorporate and test the following domain hypothesis concretely in "
+        "your mutation:\n"
+        f"{research_idea.strip()}"
+    )
 
 
 def _render_search_replace_example() -> str:
@@ -346,10 +421,50 @@ def _render_json_output_format() -> str:
     )
 
 
-def _render_output_format(use_json_schema: bool) -> str:
-    """Returns output formatting rules for JSON-schema or SEARCH/REPLACE."""
+def _render_era_plan_rewrite_format(evolve_entire_file: bool) -> str:
+    """Returns ERA 3-part ``<explanation>``/``<plan>``/``<rewrite>`` rules."""
+    scope_rule = (
+        "Provide the complete replacement Python file inside `<rewrite>`."
+        if evolve_entire_file
+        else (
+            "Provide ONLY the complete replacement code for the mutable block "
+            f"between {patching.EVOLVE_START_MARKER} and "
+            f"{patching.EVOLVE_END_MARKER} inside `<rewrite>` (do not repeat "
+            "the marker lines or immutable outer code)."
+        )
+    )
+    return (
+        "# Output Format (ERA Structured Explanation, Plan, and Rewrite)\n"
+        "Respond using these exact three XML-style sections:\n"
+        "<explanation>\n"
+        "Diagnose the current program's main bottleneck, failure modes, or "
+        "missed algorithmic opportunities.\n"
+        "</explanation>\n"
+        "<plan>\n"
+        "1. Concrete step-by-step algorithmic plan for the improved design.\n"
+        "2. How each change addresses the diagnostics and constraints.\n"
+        "</plan>\n"
+        "<rewrite>\n"
+        "```python\n"
+        "<complete, syntactically valid replacement mutable code>\n"
+        "```\n"
+        "</rewrite>\n"
+        f"Rules:\n- {scope_rule}\n"
+        "- Make sure the rewritten code is self-contained, preserves required "
+        "function signatures, and passes Python syntax validation."
+    )
+
+
+def _render_output_format(
+    use_json_schema: bool,
+    prompt_style: str,
+    evolve_entire_file: bool,
+) -> str:
+    """Returns output formatting rules for JSON, ERA rewrite, or diff mode."""
     if use_json_schema:
         return _render_json_output_format()
+    if prompt_style == "era_plan_rewrite":
+        return _render_era_plan_rewrite_format(evolve_entire_file)
     search = patching.SEARCH_MARKER
     divider = patching.DIVIDER_MARKER
     replace = patching.REPLACE_MARKER
@@ -378,12 +493,21 @@ def _render_output_format(use_json_schema: bool) -> str:
     )
 
 
-def _sample_mutation_directive(rng: random.Random) -> str:
+def _sample_mutation_directive(
+    rng: random.Random,
+    has_cross_branch: bool,
+) -> str:
     """Samples the stochastic mutation task section using ``rng``."""
     task_instruction = _sample_weighted_choice(_TASK_INSTRUCTIONS, rng)
     focus_sentence = _sample_weighted_choice(_FOCUS_SENTENCES, rng)
     reasoning_directive = _sample_weighted_choice(_REASONING_DIRECTIVES, rng)
     parts = [task_instruction]
+    if has_cross_branch:
+        parts.append(
+            "Cross-Branch Recombination: synthesize the strongest "
+            "complementary mechanisms from the non-ancestor inspiration "
+            "programs with the current program to leap past local optima."
+        )
     if focus_sentence:
         parts.append(focus_sentence)
     parts.append(reasoning_directive)
@@ -391,17 +515,20 @@ def _sample_mutation_directive(rng: random.Random) -> str:
 
 
 class PromptSampler:
-    """Builds diagnostic evolutionary prompts with seeded stochastic strategies.
+    """Builds diagnostic evolutionary prompts with AlphaEvolve and ERA modes.
 
     Attributes:
         evolve_entire_file: Whether the full source file is treated as mutable
             instead of only `# EVOLVE-BLOCK-START`/`# EVOLVE-BLOCK-END` blocks.
+        prompt_style: Default prompt formatting style (``"alphaevolve"``,
+            ``"era_plan_rewrite"``, or ``"hybrid"``).
     """
 
     def __init__(
         self,
         seed: int = 42,
         evolve_entire_file: bool = False,
+        prompt_style: str = "alphaevolve",
     ) -> None:
         """Initializes a deterministic prompt sampler.
 
@@ -409,10 +536,18 @@ class PromptSampler:
             seed: Seed for the internal ``random.Random`` instance.
             evolve_entire_file: When True, includes the full program text as
                 mutable code rather than extracting evolve blocks.
+            prompt_style: Default prompt output protocol (``"alphaevolve"``,
+                ``"era_plan_rewrite"``, or ``"hybrid"``).
         """
+        if prompt_style not in _VALID_PROMPT_STYLES:
+            raise ValueError(
+                f"prompt_style must be one of {sorted(_VALID_PROMPT_STYLES)}: "
+                f"{prompt_style=}"
+            )
         self._seed = seed
         self._rng = random.Random(seed)
         self.evolve_entire_file = evolve_entire_file
+        self.prompt_style = prompt_style
 
     def build_prompt(
         self,
@@ -421,6 +556,9 @@ class PromptSampler:
         inspirations: Sequence[models.ProgramCandidate],
         use_json_schema: bool = False,
         recent_failures: Sequence[models.TraceRecord] | None = None,
+        sibling_outcomes: Sequence[models.TraceRecord] | None = None,
+        research_idea: str | None = None,
+        prompt_style_override: str | None = None,
     ) -> str:
         """Builds a mutation prompt for the LLM backend.
 
@@ -430,43 +568,57 @@ class PromptSampler:
             parent: Parent program candidate selected for mutation.
             inspirations: Diverse archive programs providing alternative ideas.
             use_json_schema: When True, instructs the model to emit a strict
-                JSON payload instead of fenced SEARCH/REPLACE blocks.
+                JSON payload instead of fenced blocks or XML tags.
             recent_failures: Optional recent failed trace records to help the
                 model avoid repeating broken ideas.
+            sibling_outcomes: Optional prior trace records branched directly
+                from ``parent`` to prevent duplicate sibling attempts.
+            research_idea: Optional domain hypothesis to explore concretely on
+                this iteration.
+            prompt_style_override: Optional per-iteration prompt style
+                override (``"alphaevolve"`` or ``"era_plan_rewrite"``).
 
         Returns:
             Formatted prompt string ready to send to an LLM engine.
         """
+        effective_style = (
+            prompt_style_override
+            if prompt_style_override is not None
+            else self.prompt_style
+        )
         parent_mutable = _safe_mutable_code(
             parent.code,
             evolve_entire_file=self.evolve_entire_file,
         )
-        sections: list[str] = [
-            _render_system_preamble(),
-            f"# Problem Description\n{problem_description.strip()}",
-        ]
-        inspirations_section = _render_inspirations(
+        inspirations_section, has_cross_branch = _render_inspirations(
+            parent=parent,
             parent_mutable=parent_mutable,
             inspirations=inspirations,
             evolve_entire_file=self.evolve_entire_file,
         )
-        if inspirations_section:
-            sections.append(inspirations_section)
-
-        sections.append(
+        sections = [
+            _render_system_preamble(),
+            f"# Problem Description\n{problem_description.strip()}",
+            inspirations_section,
             _render_parent(
                 parent=parent,
                 parent_mutable=parent_mutable,
                 evolve_entire_file=self.evolve_entire_file,
-            )
-        )
-        failures_section = _render_recent_failures(recent_failures)
-        if failures_section:
-            sections.append(failures_section)
-
-        sections.append(_render_output_format(use_json_schema=use_json_schema))
-        sections.append(_sample_mutation_directive(self._rng))
-        return "\n\n".join(sections)
+            ),
+            _render_sibling_outcomes(sibling_outcomes),
+            _render_recent_failures(recent_failures),
+            _render_research_idea(research_idea),
+            _render_output_format(
+                use_json_schema=use_json_schema,
+                prompt_style=effective_style,
+                evolve_entire_file=self.evolve_entire_file,
+            ),
+            _sample_mutation_directive(
+                self._rng,
+                has_cross_branch=has_cross_branch,
+            ),
+        ]
+        return "\n\n".join(section for section in sections if section)
 
     def get_rng_state(self) -> list[Any]:
         """Returns the JSON-safe RNG state for exact checkpoint resumption."""
@@ -486,15 +638,18 @@ class PromptSampler:
         return {
             "seed": self._seed,
             "evolve_entire_file": self.evolve_entire_file,
+            "prompt_style": self.prompt_style,
             "rng_state": self.get_rng_state(),
         }
 
     def load_state(self, state: Mapping[str, Any]) -> None:
-        """Restores sampler RNG state in place from a checkpoint mapping.
+        """Restores sampler settings and RNG state in place from a checkpoint.
 
         Args:
             state: Dictionary previously produced by ``to_state()``.
         """
+        if "prompt_style" in state and isinstance(state["prompt_style"], str):
+            self.prompt_style = state["prompt_style"]
         if "rng_state" in state and state["rng_state"] is not None:
             self.set_rng_state(state["rng_state"])
 
@@ -511,6 +666,7 @@ class PromptSampler:
         sampler = cls(
             seed=int(state.get("seed", 42)),
             evolve_entire_file=bool(state.get("evolve_entire_file", False)),
+            prompt_style=str(state.get("prompt_style", "alphaevolve")),
         )
         sampler.load_state(state)
         return sampler
