@@ -142,7 +142,7 @@ def test_claude_build_command_hardened_and_template():
     assert plain_cmd[plain_cmd.index("--setting-sources") + 1] == ""
     assert plain_cmd[plain_cmd.index("--tools") + 1] == ""
     assert plain_cmd[plain_cmd.index("--max-turns") + 1] == "1"
-    assert plain_cmd[plain_cmd.index("--effort") + 1] == "max"
+    assert plain_cmd[plain_cmd.index("--effort") + 1] == "xhigh"
     assert (
         plain_cmd[plain_cmd.index("--system-prompt") + 1]
         == llm_base.PURE_MUTATOR_SYSTEM_PROMPT
@@ -197,7 +197,7 @@ def test_codex_build_command_hardened_and_template(tmp_path):
     assert "features.shell_tool=false" in cmd
     assert 'web_search="disabled"' in cmd
     assert f'model_instructions_file="{tmp_path / "system.txt"}"' in cmd
-    assert 'model_reasoning_effort="xhigh"' in cmd
+    assert 'model_reasoning_effort="max"' in cmd
     assert cmd[cmd.index("--model") + 1] == "gpt-5-codex"
     assert cmd[cmd.index("--output-schema") + 1] == str(
         tmp_path / "schema.json"

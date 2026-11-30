@@ -5,6 +5,50 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-29
+
+### Added
+
+- **Live model & reasoning-effort discovery**
+  (`local_alphaevolve.llm.discovery`, `algo-evolve models`, MCP `list_models`):
+  - Discovers available models, supported reasoning effort levels, and
+    vendor/user defaults across `agy` (`agy models` with effort-variant family
+    grouping), `codex` (`${CODEX_HOME:-~/.codex}/models_cache.json` +
+    `config.toml`, with official public fallback), `claude`
+    (`${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json` + official stable aliases),
+    and OpenAI-compatible HTTP servers (`GET /models`).
+  - Added `algo-evolve models [--backend agy|claude|codex|openai] [--api-base URL] [--json]`.
+- **Reusable user-owned backend & ensemble profiles**
+  (`local_alphaevolve.profiles`, `~/.config/algo-evolve/profiles.yaml`,
+  overridable via `ALGO_EVOLVE_PROFILES_PATH`):
+  - Added `algo-evolve profiles [list | show <name> | delete <name>]` and
+    `algo-evolve run --profile <name>` (applied before explicit CLI overrides).
+  - Added MCP `manage_profiles` tool and `profile` / `save_as_profile` support
+    on `configure_task`.
+- **Dynamic 3-round interactive pre-launch handover:** Upgraded
+  `get_launch_questionnaire` and `skills/algo-evolve/SKILL.md` to 3 rounds
+  (Round 1 `backend_profile` -> Round 2 live `list_models` `model_effort` picker
+  -> Round 3 AlphaEvolve/ERA `budget_search`), plus effort-scaled LLM timeouts
+  (`120s`–`300s` via `recommended_timeout_for_effort`).
+- **Per-arm latency & reward-per-minute telemetry:**
+  - Persisted `TraceRecord.latency_seconds` on mutation traces and added
+    `controller.summarize_engine_performance(traces)` computing per-engine
+    `calls`, `evaluated`, `accepted`, `errors`, `avg_latency_seconds`,
+    `total_latency_seconds`, `best_score`, `mean_reward`, and
+    `reward_per_minute`.
+  - Surfaced `engine_performance` in `EvolutionController.get_summary()`,
+    `algo-evolve inspect <run_dir>`, and MCP `inspect_run`.
+
+### Changed
+
+- Expanded reasoning effort levels across CLI, config, and MCP to
+  `default | none | minimal | low | medium | high | xhigh | max | ultra`
+  (`default` clears effort override to use the vendor default).
+- Enabled native `xhigh` effort on `ClaudeCLIEngine`, native `max` and `ultra`
+  reasoning effort on `CodexCLIEngine`, and automatic omission of conflicting
+  `--effort` flags on `AgyCLIEngine` when an effort-variant `model_id` is
+  specified.
+
 ## [0.2.0] - 2026-11-28
 
 ### Added

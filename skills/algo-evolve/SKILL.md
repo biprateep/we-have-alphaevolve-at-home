@@ -15,7 +15,7 @@ description: >-
   evaluator.
 license: Apache-2.0
 metadata:
-  version: "0.2.0"
+  version: "0.3.0"
 ---
 
 # Algo-Evolve: Unified AlphaEvolve + ERA Evolutionary Coding
@@ -62,19 +62,22 @@ MCP server (`algo-evolve-mcp`) or the CLI (`algo-evolve`).
 **Bootstrap (once per session):**
 
 1. **Detect MCP tools.** Check whether `algo-evolve` tools (`ping`,
-   `list_backends`, `scaffold_task`, `validate_task`,
-   `get_launch_questionnaire`, `configure_task`, `run_evolution`,
-   `resume_evolution`, `inspect_run`, `get_best_program`) are available in your
-   tool list. In Claude Code, deferred MCP tools can be loaded via `ToolSearch`.
+   `list_backends`, `list_models`, `manage_profiles`, `scaffold_task`,
+   `validate_task`, `get_launch_questionnaire`, `configure_task`,
+   `run_evolution`, `resume_evolution`, `inspect_run`, `get_best_program`) are
+   available in your tool list. In Claude Code, deferred MCP tools can be
+   loaded via `ToolSearch`.
 2. **Call `ping`.** Confirm installed CLI mutators (`agy`, `claude`, `codex`),
    detected outer harness, and nested isolation status.
 3. **If MCP tools are not registered yet**, use the identical code paths via
    CLI JSON mode:
    ```bash
    algo-evolve-mcp call ping '{}'
+   algo-evolve-mcp call list_models '{}'
    algo-evolve-mcp call validate_task '{"task_dir": "path/to/task"}'
    ```
-   Or invoke the primary CLI directly (`algo-evolve run ...` and
+   Or invoke the primary CLI directly (`algo-evolve models`,
+   `algo-evolve profiles`, `algo-evolve run ...`, and
    `algo-evolve inspect <run_dir>`). Legacy `local-alphaevolve` and
    `local-alphaevolve-mcp` remain available as backward-compatible aliases.
 
@@ -86,13 +89,15 @@ MCP server (`algo-evolve-mcp`) or the CLI (`algo-evolve`).
 |---|---|---|
 | `ping()` | Health check, package version, `mcp` SDK status, outer harness detection, and available CLI backends | First call in every session |
 | `list_backends()` | Detects `agy`, `claude`, `codex` executables plus `openai` and `mock` | Choosing or debugging mutator backends |
+| `list_models(backend, api_base)` | Live-discovers vendor models, supported efforts, vendor default effort, and source across `agy`, `claude`, `codex`, and OpenAI `/models` | Populating exact model & effort choices |
+| `manage_profiles(action, name, profile_data)` | Lists, shows, saves, or deletes reusable single-backend and ensemble presets in `~/.config/algo-evolve/profiles.yaml` | Reusing or managing launch presets across tasks |
 | `scaffold_task(task_dir, name, problem_description, seed_code, evaluator_code, ..., research_ideas, selection_strategy, prompt_style)` | Writes validated `seed_program.py`, `evaluator.py`, and `config.yaml` (with optional ERA `research_ideas`, `selection_strategy`, and `prompt_style`) | Setting up a new evolutionary problem |
 | `validate_task(task_dir)` | Checks config, `# EVOLVE-BLOCK-START/END`, Python syntax, and runs a 1-shot seed evaluation | Mandatory gate before configuring or running |
-| `get_launch_questionnaire(task_dir, seed_runtime_seconds, round_number)` | Builds the 2-round harness-agnostic launch menu tailored to installed CLIs, ERA/Island presets, and seed eval speed | Mandatory before launch unless user already specified all parameters |
-| `configure_task(task_dir, selections, overrides, dry_run)` | Applies questionnaire selections and custom dotted/nested overrides (including `research_ideas`, `archive.selection_strategy`, `evolution.prompt_style`), validates, and atomically writes `config.yaml` | Persisting user launch choices before running |
+| `get_launch_questionnaire(task_dir, seed_runtime_seconds, round_number, selected_backends, api_base)` | Builds the dynamic 3-round launch menu tailored to saved profiles, installed CLIs, live `list_models` catalogs, ERA/Island presets, and seed eval speed | Mandatory before launch unless user already specified all parameters |
+| `configure_task(task_dir, selections, overrides, dry_run, ..., profile, save_as_profile, selected_backends, api_base)` | Applies saved profile, 3-round selections, and overrides (auto-scaling effort timeouts and resolving `agy` effort variants), validates, optionally saves a profile, and atomically writes `config.yaml` | Persisting user launch choices before running |
 | `run_evolution(task_dir, output_dir, iterations, backend, model, effort, workers, seed, max_wall_time_seconds, target_score, max_stagnant_iterations, ..., selection_strategy, prompt_style, research_ideas)` | Runs a checkpointed evolutionary search under iteration, wall-time, target-score, or stagnation budgets | Launching a bounded or open-ended search |
 | `resume_evolution(run_dir, extra_iterations, backend, model, effort, max_wall_time_seconds, target_score, max_stagnant_iterations, ...)` | Restores exact archive/PUCT/RNG/engine checkpoint state and continues with updated budgets | Extending promising runs without losing state |
-| `inspect_run(run_dir, top_k, max_recent_errors)` | Summarizes progress, best score/metrics, Pareto front, top candidates, and failure diagnostics | Analyzing runs and guiding next iterations |
+| `inspect_run(run_dir, top_k, max_recent_errors)` | Summarizes progress, best score/metrics, Pareto front, top candidates, per-arm `engine_performance` (latency & `reward_per_minute`), and failure diagnostics | Analyzing runs and guiding next iterations |
 | `get_best_program(run_dir)` | Returns the best candidate's full source code, score, metrics, rationale, and diagnostics | Auditing or adopting the winning solution |
 
 ---
@@ -179,27 +184,47 @@ Call `validate_task(task_dir)` and inspect the returned `eval_result`:
 ### Phase 4 — Interactive Pre-Launch Handover (`<HARD-GATE>`)
 
 After `validate_task(task_dir)` passes, hand launch parameter choices cleanly
-to the user before spending any LLM quota:
+to the user across a dynamic 3-round flow before spending any LLM quota:
 
-1. Call `get_launch_questionnaire(task_dir, seed_runtime_seconds=eval_result["runtime_seconds"])`.
-2. Present **Round 1 (`Backend, Model/Effort & Routing`)** via `<ask-user>`,
-   keeping the `(Recommended)` option first while allowing custom "Other"
-   overrides (e.g., custom `llm.model` or `llm.api_base`).
-3. Present **Round 2 (`AlphaEvolve Budget, Search & Guardrails`)** via
-   `<ask-user>` — featuring **`Hybrid Islands + ERA PUCT (Recommended)`**
-   (`selection_strategy: hybrid`, `prompt_style: hybrid`), **`ERA Tree Search
-   (PUCT + Recombination)`** (`selection_strategy: puct`, `prompt_style:
-   era_plan_rewrite`), and classic Island/Parallel/Greedy presets — keeping the
-   `(Recommended)` option first while allowing custom overrides (e.g.,
-   `evolution.target_score`, `research_ideas`, `evaluator.python_bin`).
-4. Call `configure_task(task_dir, selections=..., overrides=...)` to validate
-   and atomically update `config.yaml`.
-5. Show a concise **3-line launch summary** (backend/ensemble & routing,
-   search strategy + budget/guardrails, exact `cli_command`) before invoking
-   `run_evolution`.
+1. **Round 1 (`backend_routing` — Saved Profile, Backend & Routing):**
+   Call `get_launch_questionnaire(task_dir, round_number=1, seed_runtime_seconds=eval_result["runtime_seconds"])`.
+   Present Round 1 via `<ask-user>` (including any saved profiles from
+   `~/.config/algo-evolve/profiles.yaml`, Cross-CLI Ensemble vs single CLI vs
+   local OpenAI, and routing strategy), keeping the `(Recommended)` option
+   first while allowing custom "Other" overrides.
+   - If the user picks an existing saved profile, you may skip directly to
+     Round 3 (`budget_search`) or `configure_task(..., profile="<name>")`.
+2. **Round 2 (`model_effort` — Live Model & Effort Picker):**
+   Call `get_launch_questionnaire(task_dir, round_number=2, selected_backends=[...], api_base=...)`
+   (live-populated via `list_models` / `discovery.discover_models`):
+   - **Single backend:** Present the live **Model** question (`Use vendor/CLI
+     default (Recommended)` + top discovered vendor models showing exact
+     `model_id`, `default_effort`, and `source`) and the **Effort** question
+     filtered strictly to that backend's supported levels (`Vendor default
+     (Recommended)` -> `effort: null`, plus explicit levels noting
+     auto-scaled timeouts).
+   - **Multi-backend ensemble:** Present the live concrete `fast` / `medium` /
+     `frontier` role mapping built from discovered models (or use each CLI's
+     default model / pass custom per-arm overrides via `configure_task`).
+3. **Round 3 (`budget_search` — AlphaEvolve/ERA Budget, Search & Guardrails):**
+   Call `get_launch_questionnaire(task_dir, round_number=3, seed_runtime_seconds=eval_result["runtime_seconds"])`
+   and present via `<ask-user>` — featuring **`Hybrid Islands + ERA PUCT
+   (Recommended)`** (`selection_strategy: hybrid`, `prompt_style: hybrid`),
+   **`ERA Tree Search (PUCT + Recombination)`** (`selection_strategy: puct`,
+   `prompt_style: era_plan_rewrite`), and classic Island/Parallel/Greedy
+   presets — allowing custom overrides (e.g., `evolution.target_score`,
+   `research_ideas`, `evaluator.python_bin`).
+4. **Persist & optionally save profile:** Call
+   `configure_task(task_dir, selections=..., overrides=..., selected_backends=..., profile=..., save_as_profile=...)`
+   to validate, auto-scale effort timeouts, resolve `agy` effort variants,
+   optionally save the backend/model/effort preset to
+   `~/.config/algo-evolve/profiles.yaml`, and atomically update `config.yaml`.
+5. Show a concise **3-line launch summary** (backend/ensemble, models &
+   effort/routing, search strategy + budget/guardrails, exact `cli_command`)
+   before invoking `run_evolution`.
 
 Skip Phase 4 **only** when the user explicitly specified all launch parameters
-(backend/ensemble, effort/routing, search strategy, budget, and guardrails)
+(backend/profile, model/effort, search strategy, budget, and guardrails)
 upfront.
 
 ### Phase 5 — Run Flexible-Budget, High-Intelligence Evolution
@@ -243,6 +268,10 @@ Choose the stopping criterion and search/prompt mode that fit your workload:
 Call `inspect_run(run_dir)` (or `algo-evolve inspect <run_dir>`):
 - Check `stats` (`accepted`, `failed_eval`, `patch_errors`, `syntax_errors`,
   `llm_errors`), `stop_reason`, and `stagnant_iterations`.
+- Review `engine_performance` (per-arm `calls`, `accepted`,
+  `avg_latency_seconds`, `mean_reward`, `reward_per_minute`, `best_score`) to
+  verify which model/effort arms deliver the best score gain per wall-clock
+  minute.
 - Review `recent_errors`: if candidates repeatedly hit timeouts or the same
   constraint failure, tighten `problem_description` or enrich `evaluator.py`'s
   `diagnostics` before spending more iterations.
@@ -287,9 +316,10 @@ with a finite seed score and confirmed `# EVOLVE-BLOCK-START` /
 
 <HARD-GATE>
 Never launch `run_evolution` without completing Phase 4 (calling
-`get_launch_questionnaire`, presenting Round 1 and Round 2 via `<ask-user>`,
-and applying the choices with `configure_task`), unless the user explicitly
-supplied all launch parameters upfront.
+`get_launch_questionnaire` across Rounds 1–3 with live `list_models` options
+when choosing models/efforts, presenting via `<ask-user>`, and applying choices
+with `configure_task`), unless the user explicitly supplied all launch
+parameters upfront.
 </HARD-GATE>
 
 <HARD-GATE>
@@ -369,9 +399,12 @@ from **Agent #2 (background code mutator)**:
 
 ## Recommended Model & Effort Ensembles & Routing
 
-Match your backend mix, reasoning effort (`minimal`, `low`, `medium`, `high`,
-`xhigh`, `max`), and routing strategy (`weighted`, `ucb1`, `discounted_ucb`,
-`tiered`) to your budget:
+Match your backend mix, reasoning effort (`default`, `none`, `minimal`, `low`,
+`medium`, `high`, `xhigh`, `max`, `ultra`), and routing strategy (`weighted`,
+`ucb1`, `discounted_ucb`, `tiered`) to your budget. Run `algo-evolve models`
+(or `list_models()`) to inspect exact live models and vendor default efforts on
+your machine, and save reusable combinations in
+`~/.config/algo-evolve/profiles.yaml`:
 
 | Budget | Recommended Mix | Strategy |
 |---|---|---|
@@ -424,7 +457,7 @@ flowchart TD
   formulate --> scaffold["2. scaffold_task()"]
   scaffold --> validate{{"3. validate_task() gate"}}
   validate -- "fail: fix seed/evaluator" --> scaffold
-  validate -- "pass" --> handover{{"4. get_launch_questionnaire() + <ask-user> + configure_task()"}}
+  validate -- "pass" --> handover{{"4. 3-Round Handover (list_models + get_launch_questionnaire + configure_task)"}}
   handover --> run["5. run_evolution(selection_strategy=hybrid, prompt_style=hybrid)"]
   run --> inspect["6. inspect_run()"]
   inspect -- "promising: need more search" --> resume["resume_evolution(extra_iterations=...)"]

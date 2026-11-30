@@ -69,18 +69,32 @@ If you only want the CLI and MCP server binaries without cloning the repo:
 uv tool install "git+https://github.com/biprateep/we-have-alphaevolve-at-home.git[mcp]"
 
 # Or pinned to a tagged release:
-uv tool install "git+https://github.com/biprateep/we-have-alphaevolve-at-home.git@v0.2.0[mcp]"
+uv tool install "git+https://github.com/biprateep/we-have-alphaevolve-at-home.git@v0.3.0[mcp]"
 ```
 
 Verify both entry points:
 
 ```bash
 algo-evolve --help
+algo-evolve models
 algo-evolve-mcp call ping '{}'
 ```
 
 (Legacy `local-alphaevolve` and `local-alphaevolve-mcp` commands remain
 installed as backward-compatible aliases.)
+
+---
+
+## Reusable Backend & Ensemble Profiles
+
+`algo-evolve` stores reusable single-backend and multi-CLI ensemble presets in
+`~/.config/algo-evolve/profiles.yaml` (override the path with
+`ALGO_EVOLVE_PROFILES_PATH`).
+
+- **Discover live vendor models & efforts:** `algo-evolve models [--backend agy|claude|codex|openai] [--api-base URL] [--json]`
+- **Inspect or delete saved profiles:** `algo-evolve profiles [list | show <name> | delete <name>]`
+- **Launch with a saved profile:** `algo-evolve run --task path/to/task --profile <name>` (explicit `--backend`, `--model`, or `--effort` flags override the profile)
+- **Save from interactive handover:** Pass `save_as_profile="<name>"` to `configure_task` (or manage directly via the `manage_profiles` MCP tool).
 
 ---
 
@@ -124,7 +138,7 @@ From a clean, up-to-date `main` branch with matching versions in
 `skills/algo-evolve/SKILL.md`:
 
 ```bash
-bash scripts/release.sh v0.2.0
+bash scripts/release.sh v0.3.0
 ```
 
 Pushing the annotated `v*` tag triggers `.github/workflows/release.yml` to

@@ -14,14 +14,29 @@ import sys
 import time
 from typing import Any
 
+import yaml
+
 from local_alphaevolve import archive
 from local_alphaevolve import config
 from local_alphaevolve import controller
 from local_alphaevolve import exceptions
+from local_alphaevolve import profiles
 from local_alphaevolve import storage
+from local_alphaevolve.llm import discovery
 
 _SUPPORTED_BACKENDS = ("agy", "claude", "codex", "openai", "mock")
-_SUPPORTED_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+_SUPPORTED_DISCOVERY_BACKENDS = ("agy", "claude", "codex", "openai")
+_SUPPORTED_EFFORTS = (
+    "default",
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+)
 _SUPPORTED_ENSEMBLE_STRATEGIES = (
     "weighted",
     "ucb1",
@@ -117,9 +132,10 @@ def _apply_backend_overrides(
         for member in task_config.llm_ensemble:
             member.model = args.model
     if args.effort is not None:
-        task_config.llm.effort = args.effort
+        resolved_effort = None if args.effort == "default" else args.effort
+        task_config.llm.effort = resolved_effort
         for member in task_config.llm_ensemble:
-            member.effort = args.effort
+            member.effort = resolved_effort
     if args.api_base is not None:
         task_config.llm.api_base = args.api_base
     if args.json_schema:
@@ -189,6 +205,36 @@ def _format_score(score: float) -> str:
     return str(score)
 
 
+def _print_engine_performance(
+    engine_perf: Mapping[str, Mapping[str, Any]] | None,
+) -> None:
+    """Prints a compact per-arm latency and reward/minute table."""
+    if not engine_perf:
+        return
+    print("Engine performance:")
+    header = (
+        f"  {'Engine':<22} {'Calls':>5} {'Acc':>4} {'Err':>4} "
+        f"{'AvgLat':>8} {'Reward':>7} {'Rew/Min':>8} {'Best':>10}"
+    )
+    print(header)
+    for engine_name, row in sorted(engine_perf.items()):
+        avg_lat = float(row.get("avg_latency_seconds") or 0.0)
+        mean_rew = float(row.get("mean_reward") or 0.0)
+        rew_min_raw = row.get("reward_per_minute")
+        rew_min = (
+            f"{float(rew_min_raw):.2f}" if rew_min_raw is not None else "-"
+        )
+        best_raw = row.get("best_score")
+        best_str = (
+            _format_score(float(best_raw)) if best_raw is not None else "-"
+        )
+        print(
+            f"  {engine_name:<22} {int(row.get('calls', 0)):>5} "
+            f"{int(row.get('accepted', 0)):>4} {int(row.get('errors', 0)):>4} "
+            f"{avg_lat:>7.2f}s {mean_rew:>7.3f} {rew_min:>8} {best_str:>10}"
+        )
+
+
 def _print_summary(summary: dict[str, Any]) -> None:
     """Prints a compact human-readable run summary to stdout."""
     print(f"Task: {summary['task_name']}")
@@ -218,13 +264,20 @@ def _print_summary(summary: dict[str, Any]) -> None:
             f"{key}={value}" for key, value in sorted(stats.items())
         )
         print(f"Stats: {stat_str}")
+    _print_engine_performance(summary.get("engine_performance"))
     best_path = summary.get("best_program_path")
     if best_path:
         print(f"Best program path: {best_path}")
 
 
 def _add_backend_arguments(run_parser: argparse.ArgumentParser) -> None:
-    """Registers LLM backend override flags on the ``run`` subparser."""
+    """Registers profile and LLM backend override flags on ``run``."""
+    run_parser.add_argument(
+        "--profile",
+        type=str,
+        default=None,
+        help="Apply a saved profile before explicit CLI overrides.",
+    )
     run_parser.add_argument(
         "--backend",
         choices=_SUPPORTED_BACKENDS,
@@ -241,7 +294,7 @@ def _add_backend_arguments(run_parser: argparse.ArgumentParser) -> None:
         "--effort",
         choices=_SUPPORTED_EFFORTS,
         default=None,
-        help="Override reasoning effort level (e.g. for agy).",
+        help="Override reasoning effort level ('default' clears override).",
     )
     run_parser.add_argument(
         "--api-base",
@@ -345,9 +398,7 @@ def _add_runtime_arguments(run_parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _configure_run_parser(
-    subparsers: Any,
-) -> None:
+def _configure_run_parser(subparsers: Any) -> None:
     """Adds and configures the ``run`` subcommand parser."""
     run_parser = subparsers.add_parser(
         "run",
@@ -376,6 +427,69 @@ def _configure_run_parser(
     _add_runtime_arguments(run_parser)
 
 
+def _configure_models_parser(subparsers: Any) -> None:
+    """Adds and configures the ``models`` discovery subcommand parser."""
+    models_parser = subparsers.add_parser(
+        "models",
+        help="Discover live available models and effort levels per backend.",
+    )
+    models_parser.add_argument(
+        "--backend",
+        choices=_SUPPORTED_DISCOVERY_BACKENDS,
+        default=None,
+        help="Filter discovery to one backend (agy, claude, codex, openai).",
+    )
+    models_parser.add_argument(
+        "--api-base",
+        type=str,
+        default=None,
+        help="Base URL for OpenAI-compatible /models discovery.",
+    )
+    models_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON instead of formatted text.",
+    )
+
+
+def _configure_profiles_parser(subparsers: Any) -> None:
+    """Adds and configures the ``profiles`` management subcommand parser."""
+    profiles_parser = subparsers.add_parser(
+        "profiles",
+        help="List, show, or delete saved backend/ensemble profiles.",
+    )
+    profiles_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON output for list or show.",
+    )
+    profile_subs = profiles_parser.add_subparsers(dest="profiles_command")
+    list_parser = profile_subs.add_parser(
+        "list",
+        help="List saved profiles.",
+    )
+    list_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON output.",
+    )
+    show_parser = profile_subs.add_parser(
+        "show",
+        help="Display a saved profile definition.",
+    )
+    show_parser.add_argument("name", type=str, help="Profile name.")
+    show_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON output.",
+    )
+    delete_parser = profile_subs.add_parser(
+        "delete",
+        help="Delete a saved profile.",
+    )
+    delete_parser.add_argument("name", type=str, help="Profile name.")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Constructs the top-level CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -390,6 +504,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     _configure_run_parser(subparsers)
+    _configure_models_parser(subparsers)
+    _configure_profiles_parser(subparsers)
 
     inspect_parser = subparsers.add_parser(
         "inspect",
@@ -411,6 +527,10 @@ def _handle_resume(args: argparse.Namespace) -> int:
     if checkpoint is None:
         raise exceptions.ConfigError(f"No checkpoint.json found in {run_dir}")
     task_config = run_storage.load_task_config()
+    if args.profile is not None:
+        task_config = profiles.apply_profile_to_config(
+            task_config, args.profile
+        )
     _apply_cli_overrides(task_config, args, is_resume=True)
 
     completed = max(0, int(checkpoint.get("next_iteration", 1)) - 1)
@@ -438,6 +558,10 @@ def _handle_run(args: argparse.Namespace) -> int:
         return _handle_resume(args)
 
     task_config = config.load_task_config(args.task)
+    if args.profile is not None:
+        task_config = profiles.apply_profile_to_config(
+            task_config, args.profile
+        )
     _apply_cli_overrides(task_config, args, is_resume=False)
     run_dir = (
         args.output
@@ -451,6 +575,104 @@ def _handle_run(args: argparse.Namespace) -> int:
     evo_controller.run(additional_iterations=args.extra_iterations)
     _print_summary(evo_controller.get_summary())
     return 0
+
+
+def _handle_models(args: argparse.Namespace) -> int:
+    """Executes the ``models`` live discovery subcommand."""
+    discovered = discovery.discover_models(
+        backend=args.backend,
+        api_base=args.api_base,
+    )
+    if args.json:
+        payload = {
+            backend: [item.to_dict() for item in items]
+            for backend, items in discovered.items()
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    for backend, items in discovered.items():
+        print(f"[{backend}] ({len(items)} model(s))")
+        if not items:
+            print("  (none discovered)")
+            continue
+        for item in items:
+            marker = " *" if item.is_user_default else ""
+            efforts = (
+                ",".join(item.supported_efforts)
+                if item.supported_efforts
+                else "n/a"
+            )
+            default_eff = item.default_effort or "vendor-default"
+            tier_tag = (
+                f" tier={item.recommended_tier}"
+                if item.recommended_tier
+                else ""
+            )
+            print(
+                f"  {item.model_id}{marker} — {item.display_name} "
+                f"[efforts={efforts}; default={default_eff}{tier_tag}; "
+                f"source={item.source}]"
+            )
+    return 0
+
+
+def _summarize_profile_entry(data: Mapping[str, Any]) -> str:
+    """Builds a short one-line summary for a saved profile mapping."""
+    if isinstance(data.get("llm_ensemble"), list) and data["llm_ensemble"]:
+        arms = data["llm_ensemble"]
+        strategy = (
+            data.get("ensemble_strategy")
+            or (
+                data["evolution"].get("ensemble_strategy")
+                if isinstance(data.get("evolution"), Mapping)
+                else None
+            )
+            or "tiered"
+        )
+        return f"ensemble ({len(arms)} arms, strategy={strategy})"
+    raw_llm = data.get("llm")
+    llm_cfg: Mapping[str, Any] = (
+        raw_llm if isinstance(raw_llm, Mapping) else data
+    )
+    backend = llm_cfg.get("backend", "default")
+    model = llm_cfg.get("model") or "default"
+    effort = llm_cfg.get("effort") or "default"
+    return f"backend={backend}, model={model}, effort={effort}"
+
+
+def _handle_profiles(args: argparse.Namespace) -> int:
+    """Executes the ``profiles`` list/show/delete subcommand."""
+    action = args.profiles_command or "list"
+    as_json = bool(getattr(args, "json", False))
+    if action == "list":
+        saved = profiles.list_profiles()
+        if as_json:
+            print(json.dumps(saved, indent=2, sort_keys=True))
+            return 0
+        path = profiles.get_profiles_path()
+        if not saved:
+            print(f"No saved profiles in {path}.")
+            return 0
+        print(f"Saved profiles ({path}):")
+        for name in sorted(saved):
+            print(f"  {name}: {_summarize_profile_entry(saved[name])}")
+        return 0
+    if action == "show":
+        entry = profiles.load_profile(args.name)
+        if as_json:
+            print(json.dumps(entry, indent=2, sort_keys=True))
+        else:
+            print(yaml.safe_dump({args.name: entry}, sort_keys=False).rstrip())
+        return 0
+    if action == "delete":
+        removed = profiles.delete_profile(args.name)
+        if not removed:
+            print(f"Error: Profile {args.name!r} not found.", file=sys.stderr)
+            return 1
+        print(f"Deleted profile {args.name!r}.")
+        return 0
+    return 1
 
 
 def _inspect_from_checkpoint(
@@ -494,10 +716,9 @@ def _inspect_from_checkpoint(
 
 
 def _inspect_from_traces(
-    run_storage: storage.RunStorage,
+    traces: Sequence[Any],
 ) -> dict[str, Any]:
     """Extracts fallback inspect summary metrics from trace.jsonl."""
-    traces = run_storage.read_traces()
     best_id: str | None = None
     best_score = float("-inf")
     best_metrics: dict[str, Any] = {}
@@ -532,10 +753,11 @@ def _handle_inspect(run_dir: pathlib.Path) -> int:
     run_storage = storage.RunStorage(run_dir)
     task_config = run_storage.load_task_config()
     checkpoint = run_storage.load_checkpoint()
+    traces = run_storage.read_traces()
     details = (
         _inspect_from_checkpoint(checkpoint, task_config)
         if checkpoint is not None
-        else _inspect_from_traces(run_storage)
+        else _inspect_from_traces(traces)
     )
     best_path = run_dir / "best_program.py"
     summary: dict[str, Any] = {
@@ -543,6 +765,7 @@ def _handle_inspect(run_dir: pathlib.Path) -> int:
         "run_dir": str(run_dir),
         "max_iterations": task_config.evolution.max_iterations,
         "best_program_path": str(best_path) if best_path.exists() else None,
+        "engine_performance": controller.summarize_engine_performance(traces),
         **details,
     }
     _print_summary(summary)
@@ -568,6 +791,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_run(args)
         if args.command == "inspect":
             return _handle_inspect(args.run_dir)
+        if args.command == "models":
+            return _handle_models(args)
+        if args.command == "profiles":
+            return _handle_profiles(args)
     except exceptions.LocalAlphaEvolveError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

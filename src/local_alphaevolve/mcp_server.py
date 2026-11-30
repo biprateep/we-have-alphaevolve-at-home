@@ -50,11 +50,25 @@ from local_alphaevolve import evaluator as evaluator_module
 from local_alphaevolve import exceptions
 from local_alphaevolve import models
 from local_alphaevolve import patching
+from local_alphaevolve import profiles
 from local_alphaevolve import storage
+from local_alphaevolve.llm import discovery
 
 _CLI_BACKENDS = ("agy", "claude", "codex")
 _ALL_BACKENDS = ("agy", "claude", "codex", "openai", "mock")
-_VALID_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+_VALID_EFFORTS = frozenset(
+    {
+        "default",
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+    }
+)
 _VALID_ENSEMBLE_STRATEGIES = frozenset(
     {"weighted", "ucb1", "discounted_ucb", "tiered"}
 )
@@ -62,10 +76,15 @@ _VALID_SELECTION_STRATEGIES = frozenset({"softmax", "puct", "hybrid"})
 _VALID_PROMPT_STYLES = frozenset({"alphaevolve", "era_plan_rewrite", "hybrid"})
 _DIAGNOSTICS_EXCERPT_CHARS = 400
 _SLOW_EVAL_THRESHOLD_SECONDS = 5.0
+_MAX_DISCOVERED_MENU_MODELS = 6
 _QUESTION_ORDER: tuple[str, ...] = (
+    "saved_profile",
     "backend_mode",
     "routing_and_effort",
     "schema_and_isolation",
+    "model_selection",
+    "effort_level",
+    "ensemble_model_mapping",
     "stopping_budget",
     "search_and_concurrency",
     "early_stop_guardrails",
@@ -74,29 +93,30 @@ _HARNESS_RENDERING_HINTS: dict[str, dict[str, str]] = {
     "antigravity": {
         "tool": "ask_question",
         "notes": (
-            "Ask Round 1 then Round 2 (3 questions per round) with "
-            "(Recommended) first; accept Other for custom overrides."
+            "Ask Round 1 (backend/profile), Round 2 (live model & effort), "
+            "then Round 3 (budget/search) with (Recommended) first; accept "
+            "Other for custom overrides."
         ),
     },
     "claude": {
         "tool": "AskUserQuestion",
         "notes": (
-            "Ask Round 1 then Round 2; map each question's options directly "
-            "and pass custom text to configure_task overrides."
+            "Ask Rounds 1 -> 2 -> 3 sequentially; map each question's options "
+            "directly and pass custom text to configure_task overrides."
         ),
     },
     "codex": {
         "tool": "request_user_input",
         "notes": (
-            "Ask Round 1 then Round 2 with (Recommended) first; forward "
-            "custom answers to configure_task overrides."
+            "Ask Rounds 1 -> 2 -> 3 with (Recommended) first; forward custom "
+            "answers to configure_task overrides."
         ),
     },
     "fallback": {
         "tool": "markdown_list",
         "notes": (
-            "Render numbered multiple-choice options with (Recommended) first "
-            "and accept custom key=value overrides."
+            "Render numbered multiple-choice options per round with "
+            "(Recommended) first and accept custom key=value overrides."
         ),
     },
 }
@@ -162,6 +182,21 @@ def _resolve_seed_path(task_config: config.TaskConfig) -> pathlib.Path:
     return seed_path
 
 
+def _normalize_effort_input(effort: str | None) -> str | None:
+    """Validates an effort string and maps ``default`` to None."""
+    if effort is None:
+        return None
+    normalized = effort.strip().lower()
+    if not normalized or normalized == "default":
+        return None
+    if normalized not in _VALID_EFFORTS:
+        raise exceptions.ConfigError(
+            f"Unsupported effort {effort!r}; expected one of "
+            f"{', '.join(sorted(_VALID_EFFORTS))}."
+        )
+    return normalized
+
+
 def _apply_llm_overrides(
     task_config: config.TaskConfig,
     *,
@@ -187,14 +222,10 @@ def _apply_llm_overrides(
         for member in task_config.llm_ensemble:
             member.model = model
     if effort is not None:
-        if effort not in _VALID_EFFORTS:
-            raise exceptions.ConfigError(
-                f"Unsupported effort {effort!r}; expected one of "
-                f"{', '.join(sorted(_VALID_EFFORTS))}."
-            )
-        task_config.llm.effort = effort
+        normalized_effort = _normalize_effort_input(effort)
+        task_config.llm.effort = normalized_effort
         for member in task_config.llm_ensemble:
-            member.effort = effort
+            member.effort = normalized_effort
     if api_base is not None:
         task_config.llm.api_base = api_base
     if use_json_schema is not None:
@@ -455,8 +486,9 @@ def _build_scaffold_yaml(
     llm_settings: dict[str, Any] = {"backend": backend}
     if model is not None:
         llm_settings["model"] = model
-    if effort is not None:
-        llm_settings["effort"] = effort
+    normalized_effort = _normalize_effort_input(effort)
+    if normalized_effort is not None:
+        llm_settings["effort"] = normalized_effort
     evolution_settings: dict[str, Any] = {
         "max_iterations": int(max_iterations),
         "max_workers": int(max_workers),
@@ -759,6 +791,137 @@ def ping() -> dict[str, Any]:
             "recommended_backend": backend_info["recommended_backend"],
         }
     )
+
+
+def list_models(
+    backend: str | None = None,
+    api_base: str | None = None,
+) -> dict[str, Any]:
+    """Discovers live models, supported efforts, and vendor defaults.
+
+    Args:
+      backend: Optional single backend filter (``agy``, ``claude``, ``codex``,
+        or ``openai``). Discovers across all supported backends when omitted.
+      api_base: Optional OpenAI-compatible API base URL for ``/models`` lookup.
+
+    Returns:
+      Dictionary containing ``ok``, ``backend_filter``, ``api_base``, and
+      ``models`` mapping each backend name to serialized ``ModelInfo`` entries.
+    """
+    try:
+        discovered = discovery.discover_models(
+            backend=backend,
+            api_base=api_base,
+        )
+    except ValueError as error:
+        return _sanitize_payload({"ok": False, "error": str(error)})
+    serialized = {
+        backend_name: [item.to_dict() for item in items]
+        for backend_name, items in discovered.items()
+    }
+    return _sanitize_payload(
+        {
+            "ok": True,
+            "backend_filter": backend,
+            "api_base": api_base,
+            "models": serialized,
+        }
+    )
+
+
+def _save_profile_action(
+    profile_name: str,
+    profile_data: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Validates and persists one saved profile entry."""
+    if not isinstance(profile_data, Mapping):
+        raise exceptions.ConfigError(
+            "profile_data must be a mapping when action is 'save'."
+        )
+    saved_path = profiles.save_profile(profile_name, profile_data)
+    return {
+        "ok": True,
+        "action": "save",
+        "profiles_path": str(saved_path),
+        "name": profile_name,
+        "profile": dict(profile_data),
+    }
+
+
+def _execute_profile_action(
+    action: str,
+    name: str | None,
+    profile_data: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Executes one validated ``manage_profiles`` CRUD operation."""
+    path = profiles.get_profiles_path()
+    if action == "list":
+        all_profiles = profiles.list_profiles()
+        return {
+            "ok": True,
+            "action": "list",
+            "profiles_path": str(path),
+            "count": len(all_profiles),
+            "profiles": all_profiles,
+        }
+    if action not in ("show", "save", "delete"):
+        raise exceptions.ConfigError(
+            f"Unsupported profile action {action!r}; expected one of "
+            "list, show, save, delete."
+        )
+    if not name or not name.strip():
+        raise exceptions.ConfigError(
+            f"Profile 'name' is required for action {action!r}."
+        )
+    profile_name = name.strip()
+    if action == "save":
+        return _save_profile_action(profile_name, profile_data)
+    if action == "show":
+        return {
+            "ok": True,
+            "action": "show",
+            "profiles_path": str(path),
+            "name": profile_name,
+            "profile": profiles.load_profile(profile_name),
+        }
+    return {
+        "ok": True,
+        "action": "delete",
+        "profiles_path": str(path),
+        "name": profile_name,
+        "deleted": profiles.delete_profile(profile_name),
+    }
+
+
+def manage_profiles(
+    action: str,
+    name: str | None = None,
+    profile_data: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Lists, inspects, saves, or deletes reusable user backend profiles.
+
+    Profiles are persisted atomically in
+    ``~/.config/algo-evolve/profiles.yaml`` (or ``ALGO_EVOLVE_PROFILES_PATH``).
+
+    Args:
+      action: Operation to perform (``list``, ``show``, ``save``, or
+        ``delete``).
+      name: Profile name (required for ``show``, ``save``, and ``delete``).
+      profile_data: Mapping of backend, ensemble, or search overrides (required
+        for ``save``).
+
+    Returns:
+      Dictionary with ``ok``, ``action``, ``profiles_path``, and action-specific
+      payload fields.
+    """
+    normalized_action = (
+        action.strip().lower() if isinstance(action, str) else ""
+    )
+    try:
+        payload = _execute_profile_action(normalized_action, name, profile_data)
+    except (exceptions.LocalAlphaEvolveError, ValueError, OSError) as error:
+        return _sanitize_payload({"ok": False, "error": str(error)})
+    return _sanitize_payload(payload)
 
 
 def scaffold_task(
@@ -1113,6 +1276,98 @@ def _extract_checkpoint_progress(
     }
 
 
+def _finalize_engine_bucket(
+    bucket: Mapping[str, Any],
+) -> dict[str, float | int | None]:
+    """Converts one accumulated trace bucket into a performance summary."""
+    calls = int(bucket["calls"])
+    total_lat = float(bucket["total_latency"])
+    avg_lat = total_lat / calls if calls else 0.0
+    reward_sum = float(bucket["reward_sum"])
+    mean_reward = reward_sum / calls if calls else 0.0
+    rpm = reward_sum / (total_lat / 60.0) if total_lat > 0.0 else None
+    best = float(bucket["best_score"])
+    return {
+        "calls": calls,
+        "evaluated": int(bucket["evaluated"]),
+        "accepted": int(bucket["accepted"]),
+        "errors": int(bucket["errors"]),
+        "avg_latency_seconds": avg_lat,
+        "total_latency_seconds": total_lat,
+        "best_score": best if math.isfinite(best) else None,
+        "mean_reward": mean_reward,
+        "reward_per_minute": rpm,
+    }
+
+
+def _record_engine_trace(
+    bucket: dict[str, Any],
+    record: models.TraceRecord,
+    running_best: float,
+) -> float:
+    """Updates one engine telemetry bucket from a trace record."""
+    bucket["calls"] += 1
+    bucket["total_latency"] += max(
+        0.0, float(getattr(record, "latency_seconds", 0.0))
+    )
+    if record.status in ("llm_error", "patch_error", "syntax_error"):
+        bucket["errors"] += 1
+        return running_best
+    eval_res = record.eval_result
+    if eval_res is None:
+        return running_best
+    bucket["evaluated"] += 1
+    if record.status == "accepted":
+        bucket["accepted"] += 1
+    if eval_res.passed and math.isfinite(eval_res.score):
+        bucket["best_score"] = max(bucket["best_score"], eval_res.score)
+        improved = (
+            not math.isfinite(running_best) or eval_res.score > running_best
+        )
+        bucket["reward_sum"] += 1.0 if improved else 0.5
+        return max(running_best, eval_res.score)
+    return running_best
+
+
+def _fallback_engine_performance(
+    traces: Sequence[models.TraceRecord],
+) -> dict[str, dict[str, float | int | None]]:
+    """Computes per-arm latency and reward-per-minute telemetry from traces."""
+    buckets: dict[str, dict[str, Any]] = {}
+    running_best = float("-inf")
+    for record in traces:
+        name = record.engine_name or "unknown"
+        bucket = buckets.setdefault(
+            name,
+            {
+                "calls": 0,
+                "evaluated": 0,
+                "accepted": 0,
+                "errors": 0,
+                "total_latency": 0.0,
+                "best_score": float("-inf"),
+                "reward_sum": 0.0,
+            },
+        )
+        running_best = _record_engine_trace(bucket, record, running_best)
+    return {
+        name: _finalize_engine_bucket(bucket)
+        for name, bucket in buckets.items()
+    }
+
+
+def _summarize_engine_performance(
+    traces: Sequence[models.TraceRecord],
+) -> dict[str, dict[str, float | int | None]]:
+    """Delegates per-arm performance telemetry to ``controller`` if present."""
+    helper = getattr(controller, "summarize_engine_performance", None)
+    if callable(helper):
+        result = helper(traces)
+        if isinstance(result, Mapping):
+            return dict(result)
+    return _fallback_engine_performance(traces)
+
+
 def inspect_run(
     run_dir: str,
     top_k: int = 5,
@@ -1128,7 +1383,8 @@ def inspect_run(
 
     Returns:
       Dictionary with run statistics, best score and metrics, Pareto front
-      summary, top candidates, recent errors, and ``best_program.py`` path.
+      summary, top candidates, per-arm ``engine_performance``, recent errors,
+      and ``best_program.py`` path.
     """
     run_path = pathlib.Path(run_dir).expanduser()
     if not run_path.exists():
@@ -1153,6 +1409,7 @@ def inspect_run(
             "run_dir": str(run_path),
             "max_iterations": task_config.evolution.max_iterations,
             "best_program_path": str(best_path) if best_path.exists() else None,
+            "engine_performance": _summarize_engine_performance(traces),
             "recent_errors": _extract_recent_errors(
                 traces,
                 limit=max(0, max_recent_errors),
@@ -1466,13 +1723,70 @@ def _build_schema_options() -> list[dict[str, Any]]:
     ]
 
 
-def _build_round_one(available_cli: Sequence[str]) -> dict[str, Any]:
-    """Constructs Round 1 (Backend, Model/Effort & Routing) questionnaire."""
+def _safe_list_profiles() -> dict[str, dict[str, Any]]:
+    """Loads saved user profiles, returning an empty mapping on error."""
+    try:
+        return profiles.list_profiles()
+    except (exceptions.ConfigError, OSError):
+        return {}
+
+
+def _describe_profile(profile_data: Mapping[str, Any]) -> str:
+    """Produces a concise one-line description of a saved profile."""
+    raw_ensemble = profile_data.get("llm_ensemble")
+    if isinstance(raw_ensemble, Sequence) and not isinstance(raw_ensemble, str):
+        if raw_ensemble:
+            arms = ", ".join(
+                str(arm.get("backend", "llm"))
+                for arm in raw_ensemble
+                if isinstance(arm, Mapping)
+            )
+            return f"Saved ensemble ({len(raw_ensemble)} arms: {arms})."
+    raw_llm = profile_data.get("llm")
+    llm_map = raw_llm if isinstance(raw_llm, Mapping) else profile_data
+    backend = llm_map.get("backend", "default")
+    model = llm_map.get("model") or "vendor default"
+    effort = llm_map.get("effort") or "vendor default"
+    return f"Saved profile: backend={backend}, model={model}, effort={effort}."
+
+
+def _build_saved_profile_question(
+    saved_profiles: Mapping[str, Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Builds the Round 1 saved-profile selection question."""
+    options = [
+        _make_option(
+            "configure_fresh",
+            "Configure fresh backend & model",
+            "Choose backends, live models, and effort levels interactively.",
+            {},
+            recommended=True,
+        )
+    ]
+    for name, data in saved_profiles.items():
+        options.append(
+            _make_option(
+                f"profile:{name}",
+                f"Saved profile: {name}",
+                _describe_profile(data),
+                {},
+            )
+        )
     return {
-        "round": 1,
-        "id": "backend_routing",
-        "title": "Backend, Model/Effort & Routing",
-        "questions": [
+        "id": "saved_profile",
+        "question": "Start from a saved profile or configure fresh?",
+        "options": options,
+    }
+
+
+def _build_round_one(available_cli: Sequence[str]) -> dict[str, Any]:
+    """Constructs Round 1 (Saved Profile, Backend & Routing) questionnaire."""
+    questions: list[dict[str, Any]] = []
+    saved_profiles = _safe_list_profiles()
+    if saved_profiles:
+        questions.append(_build_saved_profile_question(saved_profiles))
+    questions.extend(
+        [
             {
                 "id": "backend_mode",
                 "question": "Which LLM backend or ensemble should mutate code?",
@@ -1487,6 +1801,351 @@ def _build_round_one(available_cli: Sequence[str]) -> dict[str, Any]:
                 "id": "schema_and_isolation",
                 "question": "Which output format and isolation mode?",
                 "options": _build_schema_options(),
+            },
+        ]
+    )
+    return {
+        "round": 1,
+        "id": "backend_routing",
+        "title": "Saved Profile, Backend & Routing",
+        "questions": questions,
+    }
+
+
+def _discover_for_backends(
+    target_backends: Sequence[str],
+    api_base: str | None = None,
+) -> dict[str, list[discovery.ModelInfo]]:
+    """Discovers live models for the requested target backends."""
+    discovered: dict[str, list[discovery.ModelInfo]] = {}
+    for backend in target_backends:
+        key = backend.strip().lower()
+        if key not in ("agy", "claude", "codex", "openai"):
+            discovered[key] = []
+            continue
+        try:
+            result = discovery.discover_models(backend=key, api_base=api_base)
+        except ValueError:
+            discovered[key] = []
+            continue
+        discovered[key] = list(result.get(key, ()))
+    return discovered
+
+
+def _collect_supported_efforts(
+    backend: str,
+    model_infos: Sequence[discovery.ModelInfo],
+) -> tuple[str, ...]:
+    """Collects canonical supported effort levels for one backend."""
+    order = (
+        "none",
+        "minimal",
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+    )
+    seen: set[str] = set()
+    for info in model_infos:
+        for effort in info.supported_efforts:
+            seen.add(effort.strip().lower())
+    if not seen:
+        if backend in ("agy", "claude"):
+            return ("low", "medium", "high", "xhigh", "max")
+        if backend == "codex":
+            return ("minimal", "low", "medium", "high", "xhigh")
+        return ()
+    return tuple(level for level in order if level in seen)
+
+
+def _format_model_option(
+    backend: str,
+    info: discovery.ModelInfo,
+) -> dict[str, Any]:
+    """Builds a single Round 2 model choice from a discovered ``ModelInfo``."""
+    label = (
+        info.display_name
+        if info.model_id in info.display_name
+        else f"{info.display_name} ({info.model_id})"
+    )
+    default_eff = info.default_effort or "vendor default"
+    parts = [
+        f"model_id={info.model_id}",
+        f"default_effort={default_eff}",
+        f"source={info.source}",
+    ]
+    if info.supported_efforts:
+        parts.append(f"efforts={','.join(info.supported_efforts)}")
+    option = _make_option(
+        f"model:{info.model_id}",
+        label,
+        "; ".join(parts),
+        {"llm": {"backend": backend, "model": info.model_id}},
+    )
+    if info.effort_variants:
+        option["effort_variants"] = dict(info.effort_variants)
+    return option
+
+
+def _build_single_backend_model_options(
+    backend: str,
+    model_infos: Sequence[discovery.ModelInfo],
+) -> list[dict[str, Any]]:
+    """Builds Round 2 live model options for a single backend."""
+    user_default = next(
+        (info for info in model_infos if info.is_user_default), None
+    )
+    default_note = (
+        f"Active CLI default: {user_default.model_id} "
+        f"(source={user_default.source})."
+        if user_default is not None
+        else f"Uses {backend}'s active vendor/CLI default model."
+    )
+    options = [
+        _make_option(
+            "vendor_default",
+            "Use vendor/CLI default",
+            default_note,
+            {"llm": {"backend": backend, "model": None}},
+            recommended=True,
+        )
+    ]
+    added = 0
+    for info in model_infos:
+        if info.model_id == "default":
+            continue
+        options.append(_format_model_option(backend, info))
+        added += 1
+        if added >= _MAX_DISCOVERED_MENU_MODELS:
+            break
+    return options
+
+
+def _build_single_backend_effort_options(
+    backend: str,
+    model_infos: Sequence[discovery.ModelInfo],
+) -> list[dict[str, Any]]:
+    """Builds Round 2 effort options filtered to the backend's capabilities."""
+    default_timeout = discovery.recommended_timeout_for_effort(None)
+    options = [
+        _make_option(
+            "effort_default",
+            "Vendor default",
+            f"Omit effort flag to use vendor default "
+            f"(auto timeout: {default_timeout}s).",
+            {"llm": {"effort": None}},
+            recommended=True,
+        )
+    ]
+    for effort in _collect_supported_efforts(backend, model_infos):
+        timeout_s = discovery.recommended_timeout_for_effort(effort)
+        options.append(
+            _make_option(
+                f"effort_{effort}",
+                f"{effort} (auto timeout {timeout_s}s)",
+                f"Explicit reasoning effort={effort}; auto-scales "
+                f"timeout_seconds to {timeout_s}s.",
+                {"llm": {"effort": effort}},
+            )
+        )
+    return options
+
+
+def _pick_model_for_tier(
+    model_infos: Sequence[discovery.ModelInfo],
+    tier: str,
+) -> discovery.ModelInfo | None:
+    """Selects the best discovered ``ModelInfo`` matching a routing tier."""
+    candidates = [info for info in model_infos if info.model_id != "default"]
+    if not candidates:
+        return None
+    for info in candidates:
+        if info.recommended_tier == tier:
+            return info
+    if tier == "frontier":
+        return candidates[0]
+    if tier == "fast":
+        return candidates[-1]
+    return candidates[len(candidates) // 2]
+
+
+def _build_live_ensemble_arm(
+    backend: str,
+    tier: str,
+    effort: str,
+    weight: float,
+    cost_weight: float,
+    model_infos: Sequence[discovery.ModelInfo],
+) -> dict[str, Any]:
+    """Builds one concrete ensemble arm from live discovered models."""
+    chosen = _pick_model_for_tier(model_infos, tier)
+    resolved_eff = discovery.resolve_effort_for_backend(backend, effort)
+    timeout_s = discovery.recommended_timeout_for_effort(resolved_eff)
+    model_id: str | None = chosen.model_id if chosen is not None else None
+    arm_effort: str | None = resolved_eff
+    if (
+        backend == "agy"
+        and chosen is not None
+        and resolved_eff is not None
+        and resolved_eff in chosen.effort_variants
+    ):
+        model_id = chosen.effort_variants[resolved_eff]
+        arm_effort = None
+    return {
+        "backend": backend,
+        "name": f"{backend}_{tier}",
+        "model": model_id,
+        "effort": arm_effort,
+        "timeout_seconds": timeout_s,
+        "tier": tier,
+        "weight": weight,
+        "cost_weight": cost_weight,
+        "isolate_harness": True,
+    }
+
+
+def _build_live_ensemble_arms(
+    target_backends: Sequence[str],
+    discovered: Mapping[str, Sequence[discovery.ModelInfo]],
+) -> list[dict[str, Any]]:
+    """Constructs fast/medium/frontier arms from live discovered models."""
+    specs = (
+        ("fast", "low", 0.5, 0.5),
+        ("medium", "medium", 0.3, 1.0),
+        ("frontier", "high", 0.2, 2.0),
+    )
+    arms: list[dict[str, Any]] = []
+    for idx, (tier, effort, weight, cost_weight) in enumerate(specs):
+        backend = target_backends[idx % len(target_backends)]
+        arms.append(
+            _build_live_ensemble_arm(
+                backend=backend,
+                tier=tier,
+                effort=effort,
+                weight=weight,
+                cost_weight=cost_weight,
+                model_infos=discovered.get(backend, ()),
+            )
+        )
+    return arms
+
+
+def _build_default_ensemble_arms(
+    target_backends: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Builds CLI-default ensemble arms leaving model and effort unset."""
+    arms = _build_cross_cli_ensemble(target_backends)
+    default_timeout = discovery.recommended_timeout_for_effort(None)
+    for arm in arms:
+        arm["model"] = None
+        arm["effort"] = None
+        arm["timeout_seconds"] = default_timeout
+    return arms
+
+
+def _build_multi_backend_options(
+    target_backends: Sequence[str],
+    live_arms: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Builds Round 2 ensemble mapping options from live discovered arms."""
+    arm_summary = ", ".join(
+        f"{arm['tier']}={arm['backend']}:{arm['model'] or 'default'}"
+        f"({arm['effort'] or 'default'})"
+        for arm in live_arms
+    )
+    default_arms = _build_default_ensemble_arms(target_backends)
+    return [
+        _make_option(
+            "live_discovered_ensemble",
+            "Live fast/medium/frontier ensemble",
+            f"Discovered role mapping: {arm_summary}.",
+            {
+                "llm": copy.deepcopy(dict(live_arms[0])),
+                "llm_ensemble": [copy.deepcopy(dict(a)) for a in live_arms],
+            },
+            recommended=True,
+        ),
+        _make_option(
+            "cli_default_ensemble",
+            "Use each CLI's default model",
+            "Leaves model and effort unset so each CLI uses its own active "
+            "vendor default.",
+            {
+                "llm": {
+                    "backend": target_backends[0],
+                    "model": None,
+                    "effort": None,
+                    "isolate_harness": True,
+                },
+                "llm_ensemble": default_arms,
+            },
+        ),
+        _make_option(
+            "custom_ensemble_overrides",
+            "Custom per-arm models/efforts (supply overrides)",
+            "Keep selected backends and pass custom llm_ensemble overrides "
+            "via configure_task.",
+            {},
+        ),
+    ]
+
+
+def _build_multi_backend_round_two(
+    target_backends: Sequence[str],
+    discovered: Mapping[str, Sequence[discovery.ModelInfo]],
+) -> dict[str, Any]:
+    """Builds Round 2 live ensemble role-mapping options for multiple CLIs."""
+    live_arms = _build_live_ensemble_arms(target_backends, discovered)
+    return {
+        "round": 2,
+        "id": "model_effort",
+        "title": "Live Model & Effort Selection",
+        "mode": "multi_backend",
+        "target_backends": list(target_backends),
+        "questions": [
+            {
+                "id": "ensemble_model_mapping",
+                "question": (
+                    "How should live models and efforts map across ensemble "
+                    "tiers?"
+                ),
+                "options": _build_multi_backend_options(
+                    target_backends, live_arms
+                ),
+            }
+        ],
+    }
+
+
+def _build_round_two_model_effort(
+    target_backends: Sequence[str],
+    discovered: Mapping[str, Sequence[discovery.ModelInfo]],
+) -> dict[str, Any]:
+    """Constructs Round 2 (Live Model & Effort Selection) questionnaire."""
+    if len(target_backends) > 1:
+        return _build_multi_backend_round_two(target_backends, discovered)
+    backend = target_backends[0] if target_backends else "openai"
+    infos = list(discovered.get(backend, ()))
+    return {
+        "round": 2,
+        "id": "model_effort",
+        "title": "Live Model & Effort Selection",
+        "mode": "single_backend",
+        "target_backends": [backend],
+        "questions": [
+            {
+                "id": "model_selection",
+                "question": f"Which live model should {backend} use?",
+                "options": _build_single_backend_model_options(backend, infos),
+            },
+            {
+                "id": "effort_level",
+                "question": (
+                    f"Which reasoning effort level should {backend} use?"
+                ),
+                "options": _build_single_backend_effort_options(backend, infos),
             },
         ],
     }
@@ -1700,12 +2359,12 @@ def _build_guardrail_options() -> list[dict[str, Any]]:
     ]
 
 
-def _build_round_two(
+def _build_round_three(
     seed_runtime_seconds: float | None,
 ) -> dict[str, Any]:
-    """Constructs Round 2 (Budget, Search & Guardrails) questionnaire."""
+    """Constructs Round 3 (Budget, Search & Guardrails) questionnaire."""
     return {
-        "round": 2,
+        "round": 3,
         "id": "budget_search",
         "title": "AlphaEvolve Budget, Search & Guardrails",
         "questions": [
@@ -1852,8 +2511,8 @@ def _validate_questionnaire_args(
     seed_runtime_seconds: float | None,
 ) -> str | None:
     """Validates optional arguments for ``get_launch_questionnaire``."""
-    if round_number is not None and round_number not in (1, 2):
-        return f"round_number must be 1, 2, or None: {round_number=}"
+    if round_number is not None and round_number not in (1, 2, 3):
+        return f"round_number must be 1, 2, 3, or None: {round_number=}"
     if seed_runtime_seconds is not None and (
         not math.isfinite(seed_runtime_seconds) or seed_runtime_seconds < 0.0
     ):
@@ -1905,6 +2564,7 @@ def _build_effective_summary(
             "backend": member.backend,
             "model": member.model,
             "effort": member.effort,
+            "timeout_seconds": member.timeout_seconds,
             "tier": member.tier,
             "weight": member.weight,
             "cost_weight": member.cost_weight,
@@ -1917,6 +2577,7 @@ def _build_effective_summary(
         "backend": validated.llm.backend,
         "model": validated.llm.model,
         "effort": validated.llm.effort,
+        "timeout_seconds": validated.llm.timeout_seconds,
         "isolate_harness": validated.llm.isolate_harness,
         "use_json_schema": validated.llm.use_json_schema,
         "ensemble_size": len(ensemble_members),
@@ -1935,17 +2596,59 @@ def _build_effective_summary(
     }
 
 
+def _resolve_target_backends(
+    selected_backends: Sequence[str] | None,
+    available_cli: Sequence[str],
+) -> list[str]:
+    """Determines target backends for Round 2 live model discovery."""
+    if selected_backends:
+        cleaned = [
+            backend.strip().lower()
+            for backend in selected_backends
+            if isinstance(backend, str) and backend.strip()
+        ]
+        if cleaned:
+            return cleaned
+    return list(available_cli) if available_cli else ["openai"]
+
+
+def _build_selected_rounds(
+    *,
+    available_cli: Sequence[str],
+    target_backends: Sequence[str],
+    seed_runtime_seconds: float | None,
+    round_number: int | None,
+    api_base: str | None,
+) -> list[dict[str, Any]]:
+    """Constructs the requested subset of the 3 launch questionnaire rounds."""
+    if round_number == 1:
+        return [_build_round_one(available_cli)]
+    if round_number == 2:
+        discovered = _discover_for_backends(target_backends, api_base=api_base)
+        return [_build_round_two_model_effort(target_backends, discovered)]
+    if round_number == 3:
+        return [_build_round_three(seed_runtime_seconds)]
+    discovered = _discover_for_backends(target_backends, api_base=api_base)
+    return [
+        _build_round_one(available_cli),
+        _build_round_two_model_effort(target_backends, discovered),
+        _build_round_three(seed_runtime_seconds),
+    ]
+
+
 def get_launch_questionnaire(
     task_dir: str,
     seed_runtime_seconds: float | None = None,
     round_number: int | None = None,
+    selected_backends: Sequence[str] | None = None,
+    api_base: str | None = None,
 ) -> dict[str, Any]:
-    """Builds the 2-round harness-agnostic pre-launch configuration menu.
+    """Builds the 3-round dynamic harness-agnostic pre-launch menu.
 
-    Dynamically inspects installed CLI backends (``agy``, ``claude``,
-    ``codex``) and the target task's configuration to return structured
-    multiple-choice options with ``(Recommended)`` defaults and concrete
-    ``config_patch`` payloads.
+    Round 1 covers saved profiles, backend/ensemble mode, and routing. Round 2
+    dynamically populates live vendor models and supported reasoning efforts via
+    :func:`discovery.discover_models`. Round 3 covers AlphaEvolve/ERA budgets,
+    search presets, and early-stop guardrails.
 
     Args:
       task_dir: Path to a task directory containing ``config.yaml`` or directly
@@ -1953,7 +2656,11 @@ def get_launch_questionnaire(
       seed_runtime_seconds: Optional measured seed evaluation runtime in
         seconds; when above 5.0 seconds, adapts the recommended iteration and
         wall-time budget automatically.
-      round_number: Optional filter (``1`` or ``2``) to return only one round.
+      round_number: Optional filter (``1``, ``2``, or ``3``) to return only one
+        round.
+      selected_backends: Optional list of backend names selected in Round 1 to
+        scope Round 2 live model & effort discovery.
+      api_base: Optional OpenAI-compatible API base URL for Round 2 discovery.
 
     Returns:
       Dictionary containing ``ok``, detected environment metadata, ``rounds``,
@@ -1970,12 +2677,13 @@ def get_launch_questionnaire(
 
     resolved_dir, _ = _resolve_config_yaml_path(task_path)
     available_cli = list(list_backends()["available_cli_backends"])
-    all_rounds = [
-        _build_round_one(available_cli),
-        _build_round_two(seed_runtime_seconds),
-    ]
-    selected_rounds = (
-        all_rounds if round_number is None else [all_rounds[round_number - 1]]
+    target_backends = _resolve_target_backends(selected_backends, available_cli)
+    selected_rounds = _build_selected_rounds(
+        available_cli=available_cli,
+        target_backends=target_backends,
+        seed_runtime_seconds=seed_runtime_seconds,
+        round_number=round_number,
+        api_base=api_base,
     )
     return _sanitize_payload(
         {
@@ -1984,6 +2692,7 @@ def get_launch_questionnaire(
             "task_name": task_config.name,
             "detected_outer_harness": _detect_outer_harness(),
             "available_cli_backends": available_cli,
+            "target_backends": target_backends,
             "seed_runtime_seconds": seed_runtime_seconds,
             "rounds": selected_rounds,
             "harness_rendering_hints": copy.deepcopy(_HARNESS_RENDERING_HINTS),
@@ -2007,6 +2716,155 @@ def _apply_direct_era_settings(
         task_settings["research_ideas"] = [
             str(idea).strip() for idea in research_ideas if str(idea).strip()
         ]
+
+
+def _extract_profile_name(
+    profile: str | None,
+    selections: Mapping[str, str] | None,
+) -> str | None:
+    """Resolves a saved profile name from explicit kwarg or Round 1 choice."""
+    if profile is not None and profile.strip():
+        return profile.strip()
+    if selections and "saved_profile" in selections:
+        raw = str(selections["saved_profile"]).strip()
+        if raw.startswith("profile:"):
+            return raw.removeprefix("profile:").strip()
+        prefix = "Saved profile: "
+        if raw.startswith(prefix):
+            return raw.removeprefix(prefix).strip()
+    return None
+
+
+def _apply_saved_profile_to_settings(
+    settings: dict[str, Any],
+    resolved_dir: pathlib.Path,
+    profile_name: str,
+) -> None:
+    """Overlays a saved profile onto serialized task settings."""
+    base_cfg = config.TaskConfig.from_dict(
+        {**settings, "task_dir": str(resolved_dir)}
+    )
+    overlaid = profiles.apply_profile_to_config(base_cfg, profile_name)
+    overlaid_settings = overlaid.to_dict()
+    for section in ("llm", "llm_ensemble", "evolution", "archive"):
+        settings[section] = copy.deepcopy(overlaid_settings[section])
+
+
+def _has_explicit_timeout_override(
+    overrides: Mapping[str, Any] | None,
+) -> bool:
+    """Returns True if ``overrides`` sets ``llm.timeout_seconds``."""
+    if not overrides:
+        return False
+    if "llm.timeout_seconds" in overrides:
+        return True
+    raw_llm = overrides.get("llm")
+    return isinstance(raw_llm, Mapping) and "timeout_seconds" in raw_llm
+
+
+def _extract_agy_variant_map(
+    questionnaire: Mapping[str, Any],
+) -> dict[str, dict[str, str]]:
+    """Collects ``model_id -> effort_variants`` maps from Round 2 options."""
+    variants: dict[str, dict[str, str]] = {}
+    for round_data in questionnaire.get("rounds", ()):
+        for question in round_data.get("questions", ()):
+            for option in question.get("options", ()):
+                raw_variants = option.get("effort_variants")
+                llm_patch = option.get("config_patch", {}).get("llm", {})
+                model_id = llm_patch.get("model")
+                if isinstance(raw_variants, Mapping) and model_id:
+                    variants[str(model_id)] = {
+                        str(k): str(v) for k, v in raw_variants.items()
+                    }
+    return variants
+
+
+def _finalize_llm_arm_effort_and_timeout(
+    arm: dict[str, Any],
+    *,
+    agy_variants: Mapping[str, Mapping[str, str]],
+    explicit_timeout: bool,
+    scale_timeout: bool,
+) -> None:
+    """Resolves ``agy`` effort-variant models and auto-scales timeouts."""
+    backend = str(arm.get("backend", "")).strip().lower()
+    raw_effort = arm.get("effort")
+    normalized_effort = _normalize_effort_input(
+        str(raw_effort) if raw_effort is not None else None
+    )
+    arm["effort"] = normalized_effort
+    model_id = arm.get("model")
+    effective_effort = normalized_effort
+
+    if backend == "agy" and isinstance(model_id, str) and model_id.strip():
+        if discovery.model_id_encodes_effort(model_id):
+            arm["effort"] = None
+            suffix = model_id.rsplit("-", 1)[-1].lower()
+            effective_effort = effective_effort or suffix
+        elif normalized_effort is not None:
+            variant_map = agy_variants.get(model_id)
+            if variant_map and normalized_effort in variant_map:
+                arm["model"] = variant_map[normalized_effort]
+                arm["effort"] = None
+
+    if scale_timeout and not explicit_timeout and effective_effort is not None:
+        arm["timeout_seconds"] = discovery.recommended_timeout_for_effort(
+            effective_effort
+        )
+
+
+def _apply_effort_scaling_and_variants(
+    settings: dict[str, Any],
+    *,
+    questionnaire: Mapping[str, Any],
+    overrides: Mapping[str, Any] | None,
+    effort_changed: bool,
+) -> None:
+    """Applies ``agy`` variant resolution and effort-scaled timeouts."""
+    agy_variants = _extract_agy_variant_map(questionnaire)
+    explicit_timeout = _has_explicit_timeout_override(overrides)
+    llm_cfg = settings.get("llm")
+    if isinstance(llm_cfg, dict):
+        _finalize_llm_arm_effort_and_timeout(
+            llm_cfg,
+            agy_variants=agy_variants,
+            explicit_timeout=explicit_timeout,
+            scale_timeout=effort_changed or llm_cfg.get("effort") is not None,
+        )
+    explicit_ens = bool(overrides and "llm_ensemble" in overrides)
+    for member in settings.get("llm_ensemble", ()):
+        if isinstance(member, dict):
+            _finalize_llm_arm_effort_and_timeout(
+                member,
+                agy_variants=agy_variants,
+                explicit_timeout=explicit_ens,
+                scale_timeout=True,
+            )
+
+
+def _build_profile_from_config(validated: config.TaskConfig) -> dict[str, Any]:
+    """Extracts a reusable profile payload from a validated ``TaskConfig``."""
+    payload: dict[str, Any] = {
+        "llm": validated.llm.to_dict(),
+        "evolution": {
+            "ensemble_strategy": validated.evolution.ensemble_strategy,
+            "prompt_style": validated.evolution.prompt_style,
+            "max_workers": validated.evolution.max_workers,
+        },
+        "archive": {
+            "selection_strategy": validated.archive.selection_strategy,
+            "puct_c": validated.archive.puct_c,
+            "puct_backprop_on_failure": (
+                validated.archive.puct_backprop_on_failure
+            ),
+        },
+    }
+    if validated.llm_ensemble:
+        payload["llm_ensemble"] = [
+            member.to_dict() for member in validated.llm_ensemble
+        ]
+    return payload
 
 
 def _validate_and_persist_task_config(
@@ -2035,6 +2893,8 @@ def _build_configure_response(
     applied: Mapping[str, str],
     *,
     dry_run: bool,
+    profile_applied: str | None = None,
+    saved_profile: str | None = None,
 ) -> dict[str, Any]:
     """Builds the standardized response dictionary for ``configure_task``."""
     return _sanitize_payload(
@@ -2043,6 +2903,8 @@ def _build_configure_response(
             "task_dir": str(resolved_dir),
             "config_path": str(config_path),
             "dry_run": dry_run,
+            "profile_applied": profile_applied,
+            "saved_profile": saved_profile,
             "applied_selections": dict(applied),
             "effective_summary": _build_effective_summary(
                 validated, resolved_dir
@@ -2050,6 +2912,82 @@ def _build_configure_response(
             "cli_command": f"algo-evolve run --task {resolved_dir}",
         }
     )
+
+
+def _load_configure_questionnaire(
+    task_dir: str,
+    *,
+    selections: Mapping[str, str] | None,
+    selected_backends: Sequence[str] | None,
+    api_base: str | None,
+) -> dict[str, Any]:
+    """Loads the questionnaire rounds needed to resolve ``configure_task``."""
+    round2_keys = {"model_selection", "effort_level", "ensemble_model_mapping"}
+    needs_r2 = bool(
+        selected_backends
+        or api_base
+        or (selections and any(key in round2_keys for key in selections))
+    )
+    if needs_r2:
+        return get_launch_questionnaire(
+            task_dir,
+            selected_backends=selected_backends,
+            api_base=api_base,
+        )
+    r1 = get_launch_questionnaire(task_dir, round_number=1)
+    if not r1.get("ok"):
+        return r1
+    r3 = get_launch_questionnaire(task_dir, round_number=3)
+    if not r3.get("ok"):
+        return r3
+    return {**r1, "rounds": [*r1["rounds"], *r3["rounds"]]}
+
+
+def _apply_configure_pipeline(
+    *,
+    task_path: pathlib.Path,
+    resolved_dir: pathlib.Path,
+    config_path: pathlib.Path,
+    questionnaire: Mapping[str, Any],
+    selections: Mapping[str, str] | None,
+    overrides: Mapping[str, Any] | None,
+    research_ideas: Sequence[str] | None,
+    selection_strategy: str | None,
+    prompt_style: str | None,
+    profile_name: str | None,
+    save_as_profile: str | None,
+    dry_run: bool,
+) -> tuple[config.TaskConfig, dict[str, str], str | None]:
+    """Runs the full validation, overlay, and persistence pipeline."""
+    settings = _load_serializable_task_settings(
+        task_path, resolved_dir, config_path
+    )
+    prior_effort = settings.get("llm", {}).get("effort")
+    if profile_name is not None:
+        _apply_saved_profile_to_settings(settings, resolved_dir, profile_name)
+    applied = _apply_selections_and_overrides(
+        settings, _build_option_lookup(questionnaire), selections, overrides
+    )
+    _apply_direct_era_settings(
+        settings,
+        research_ideas=research_ideas,
+        selection_strategy=selection_strategy,
+        prompt_style=prompt_style,
+    )
+    _apply_effort_scaling_and_variants(
+        settings,
+        questionnaire=questionnaire,
+        overrides=overrides,
+        effort_changed=settings.get("llm", {}).get("effort") != prior_effort,
+    )
+    validated = _validate_and_persist_task_config(
+        settings, resolved_dir, config_path, dry_run=dry_run
+    )
+    saved_name: str | None = None
+    if save_as_profile and save_as_profile.strip() and not dry_run:
+        saved_name = save_as_profile.strip()
+        profiles.save_profile(saved_name, _build_profile_from_config(validated))
+    return (validated, applied, saved_name)
 
 
 def configure_task(
@@ -2060,12 +2998,18 @@ def configure_task(
     research_ideas: Sequence[str] | None = None,
     selection_strategy: str | None = None,
     prompt_style: str | None = None,
+    profile: str | None = None,
+    save_as_profile: str | None = None,
+    selected_backends: Sequence[str] | None = None,
+    api_base: str | None = None,
 ) -> dict[str, Any]:
-    """Applies pre-launch questionnaire selections and overrides to a task.
+    """Applies profile, 3-round selections, and overrides to a task config.
 
-    Validates the resulting config via :meth:`config.TaskConfig.from_dict`
-    and atomically writes ``config.yaml`` (preserving relative task paths)
-    unless ``dry_run=True``.
+    Automatically scales ``timeout_seconds`` based on explicit reasoning effort
+    (unless explicitly overridden), resolves ``agy`` effort-variant model IDs
+    without conflicting ``--effort`` flags, validates via
+    :meth:`config.TaskConfig.from_dict`, optionally saves a reusable profile,
+    and atomically writes ``config.yaml`` unless ``dry_run=True``.
 
     Args:
       task_dir: Path to a task directory or task YAML configuration file.
@@ -2078,43 +3022,61 @@ def configure_task(
       research_ideas: Optional ERA research hypotheses to save in config.
       selection_strategy: Optional archive selection strategy override.
       prompt_style: Optional evolution prompt style override.
+      profile: Optional saved profile name to overlay before selections.
+      save_as_profile: Optional profile name to persist the final settings.
+      selected_backends: Optional Round 1 backends for Round 2 option lookup.
+      api_base: Optional OpenAI-compatible API base URL for Round 2 lookup.
 
     Returns:
       Dictionary with ``ok``, ``task_dir``, ``config_path``, ``dry_run``,
-      ``applied_selections``, ``effective_summary``, and ``cli_command``.
+      ``profile_applied``, ``saved_profile``, ``applied_selections``,
+      ``effective_summary``, and ``cli_command``.
     """
-    questionnaire = get_launch_questionnaire(task_dir)
+    questionnaire = _load_configure_questionnaire(
+        task_dir,
+        selections=selections,
+        selected_backends=selected_backends,
+        api_base=api_base,
+    )
     if not questionnaire.get("ok"):
         return questionnaire
 
     task_path = pathlib.Path(task_dir).expanduser()
     resolved_dir, config_path = _resolve_config_yaml_path(task_path)
+    profile_name = _extract_profile_name(profile, selections)
     try:
-        settings = _load_serializable_task_settings(
-            task_path, resolved_dir, config_path
-        )
-        applied = _apply_selections_and_overrides(
-            settings, _build_option_lookup(questionnaire), selections, overrides
-        )
-        _apply_direct_era_settings(
-            settings,
+        validated, applied, saved_name = _apply_configure_pipeline(
+            task_path=task_path,
+            resolved_dir=resolved_dir,
+            config_path=config_path,
+            questionnaire=questionnaire,
+            selections=selections,
+            overrides=overrides,
             research_ideas=research_ideas,
             selection_strategy=selection_strategy,
             prompt_style=prompt_style,
-        )
-        validated = _validate_and_persist_task_config(
-            settings, resolved_dir, config_path, dry_run=dry_run
+            profile_name=profile_name,
+            save_as_profile=save_as_profile,
+            dry_run=dry_run,
         )
     except (exceptions.LocalAlphaEvolveError, ValueError, OSError) as error:
         return _sanitize_payload({"ok": False, "error": str(error)})
     return _build_configure_response(
-        resolved_dir, config_path, validated, applied, dry_run=dry_run
+        resolved_dir,
+        config_path,
+        validated,
+        applied,
+        dry_run=dry_run,
+        profile_applied=profile_name,
+        saved_profile=saved_name,
     )
 
 
 TOOLS: dict[str, Callable[..., dict[str, Any]]] = {
     "ping": ping,
     "list_backends": list_backends,
+    "list_models": list_models,
+    "manage_profiles": manage_profiles,
     "scaffold_task": scaffold_task,
     "validate_task": validate_task,
     "get_launch_questionnaire": get_launch_questionnaire,

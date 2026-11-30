@@ -21,6 +21,7 @@ from local_alphaevolve import config
 from local_alphaevolve import exceptions
 from local_alphaevolve import models
 from local_alphaevolve.llm import base
+from local_alphaevolve.llm import discovery
 
 _LOGGER = logging.getLogger(__name__)
 _STDLIB_SUBPROCESS_RUN = subprocess.run
@@ -119,24 +120,6 @@ def build_sanitized_env(
 
 
 _build_sanitized_env = build_sanitized_env
-
-
-def _map_claude_effort(effort: str) -> str:
-    """Maps generic effort tiers to Claude Code ``--effort`` values."""
-    normalized = effort.strip().lower()
-    if normalized == "xhigh":
-        return "max"
-    if normalized == "minimal":
-        return "low"
-    return normalized
-
-
-def _map_codex_effort(effort: str) -> str:
-    """Maps generic effort tiers to Codex ``model_reasoning_effort`` values."""
-    normalized = effort.strip().lower()
-    if normalized == "max":
-        return "xhigh"
-    return normalized
 
 
 def _is_structured_mutation_dict(payload: Mapping[str, Any]) -> bool:
@@ -519,6 +502,27 @@ class BaseCLIEngine(base.LLMEngine):
             return self._config.system_prompt
         return base.PURE_MUTATOR_SYSTEM_PROMPT
 
+    def _render_template(
+        self,
+        prompt: str,
+        resolved_effort: str | None,
+        effective_schema: bool,
+        schema_str: str,
+    ) -> list[str] | None:
+        """Renders ``command_template`` when configured, else returns None."""
+        if self._config.command_template is None:
+            return None
+        return _render_command_template(
+            template=self._config.command_template,
+            executable=self.executable,
+            prompt=prompt,
+            model=self._config.model,
+            effort=resolved_effort,
+            timeout_seconds=self._config.timeout_seconds,
+            json_schema=schema_str if effective_schema else "",
+            extra_args=self._config.extra_args,
+        )
+
     @abc.abstractmethod
     def build_command(
         self,
@@ -769,17 +773,14 @@ class AgyCLIEngine(BaseCLIEngine):
         """
         effective_schema = use_json_schema or self._config.use_json_schema
         schema_str = json.dumps(base.MUTATION_JSON_SCHEMA)
-        if self._config.command_template is not None:
-            return _render_command_template(
-                template=self._config.command_template,
-                executable=self.executable,
-                prompt=prompt,
-                model=self._config.model,
-                effort=self._config.effort,
-                timeout_seconds=self._config.timeout_seconds,
-                json_schema=schema_str if effective_schema else "",
-                extra_args=self._config.extra_args,
-            )
+        resolved_effort = discovery.resolve_effort_for_backend(
+            "agy", self._config.effort
+        )
+        templated = self._render_template(
+            prompt, resolved_effort, effective_schema, schema_str
+        )
+        if templated is not None:
+            return templated
 
         command = [
             self.executable,
@@ -793,8 +794,10 @@ class AgyCLIEngine(BaseCLIEngine):
             command.append("--sandbox")
         if self._config.model:
             command.extend(["--model", self._config.model])
-        if self._config.effort:
-            command.extend(["--effort", self._config.effort])
+        if resolved_effort and not discovery.model_id_encodes_effort(
+            self._config.model
+        ):
+            command.extend(["--effort", resolved_effort])
         if self._config.timeout_seconds > 0:
             command.extend(
                 ["--print-timeout", f"{self._config.timeout_seconds}s"]
@@ -901,17 +904,14 @@ class ClaudeCLIEngine(BaseCLIEngine):
         del helper_dir  # Unused.
         effective_schema = use_json_schema or self._config.use_json_schema
         schema_str = json.dumps(base.MUTATION_JSON_SCHEMA)
-        if self._config.command_template is not None:
-            return _render_command_template(
-                template=self._config.command_template,
-                executable=self.executable,
-                prompt=prompt,
-                model=self._config.model,
-                effort=self._config.effort,
-                timeout_seconds=self._config.timeout_seconds,
-                json_schema=schema_str if effective_schema else "",
-                extra_args=self._config.extra_args,
-            )
+        resolved_effort = discovery.resolve_effort_for_backend(
+            "claude", self._config.effort
+        )
+        templated = self._render_template(
+            prompt, resolved_effort, effective_schema, schema_str
+        )
+        if templated is not None:
+            return templated
 
         command = [self.executable, "-p", "--output-format", "json"]
         if self._config.isolate_harness:
@@ -920,10 +920,8 @@ class ClaudeCLIEngine(BaseCLIEngine):
             )
         if self._config.model:
             command.extend(["--model", self._config.model])
-        if self._config.effort:
-            command.extend(
-                ["--effort", _map_claude_effort(self._config.effort)]
-            )
+        if resolved_effort:
+            command.extend(["--effort", resolved_effort])
         if effective_schema:
             command.extend(["--json-schema", schema_str])
         if self._config.extra_args:
@@ -985,17 +983,14 @@ class CodexCLIEngine(BaseCLIEngine):
         """
         effective_schema = use_json_schema or self._config.use_json_schema
         schema_str = json.dumps(base.MUTATION_JSON_SCHEMA)
-        if self._config.command_template is not None:
-            return _render_command_template(
-                template=self._config.command_template,
-                executable=self.executable,
-                prompt=prompt,
-                model=self._config.model,
-                effort=self._config.effort,
-                timeout_seconds=self._config.timeout_seconds,
-                json_schema=schema_str if effective_schema else "",
-                extra_args=self._config.extra_args,
-            )
+        resolved_effort = discovery.resolve_effort_for_backend(
+            "codex", self._config.effort
+        )
+        templated = self._render_template(
+            prompt, resolved_effort, effective_schema, schema_str
+        )
+        if templated is not None:
+            return templated
 
         sys_file, schema_file, last_file = _codex_helper_paths(helper_dir)
         command = [
@@ -1011,9 +1006,10 @@ class CodexCLIEngine(BaseCLIEngine):
             command.extend(_codex_isolation_args(sys_file))
         if self._config.model:
             command.extend(["--model", self._config.model])
-        if self._config.effort:
-            mapped = _map_codex_effort(self._config.effort)
-            command.extend(["-c", f'model_reasoning_effort="{mapped}"'])
+        if resolved_effort:
+            command.extend(
+                ["-c", f'model_reasoning_effort="{resolved_effort}"']
+            )
         if effective_schema:
             command.extend(["--output-schema", schema_file])
         command.extend(["--output-last-message", last_file])

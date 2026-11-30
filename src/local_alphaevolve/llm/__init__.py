@@ -8,6 +8,7 @@ from local_alphaevolve import config
 from local_alphaevolve import exceptions
 from local_alphaevolve.llm import base
 from local_alphaevolve.llm import cli_engines
+from local_alphaevolve.llm import discovery
 from local_alphaevolve.llm import ensemble
 from local_alphaevolve.llm import mock_engine
 from local_alphaevolve.llm import openai_engine
@@ -22,6 +23,17 @@ ClaudeCLIEngine = cli_engines.ClaudeCLIEngine
 CodexCLIEngine = cli_engines.CodexCLIEngine
 build_sanitized_env = cli_engines.build_sanitized_env
 extract_cli_response_text = cli_engines.extract_cli_response_text
+ModelInfo = discovery.ModelInfo
+VALID_EFFORTS = discovery.VALID_EFFORTS
+discover_agy_models = discovery.discover_agy_models
+discover_claude_models = discovery.discover_claude_models
+discover_codex_models = discovery.discover_codex_models
+discover_models = discovery.discover_models
+discover_openai_models = discovery.discover_openai_models
+model_id_encodes_effort = discovery.model_id_encodes_effort
+parse_agy_models_output = discovery.parse_agy_models_output
+recommended_timeout_for_effort = discovery.recommended_timeout_for_effort
+resolve_effort_for_backend = discovery.resolve_effort_for_backend
 OpenAICompatibleEngine = openai_engine.OpenAICompatibleEngine
 MockLLMEngine = mock_engine.MockLLMEngine
 EnsembleArm = ensemble.EnsembleArm
@@ -37,13 +49,24 @@ __all__ = [
     "LLMEngine",
     "MUTATION_JSON_SCHEMA",
     "MockLLMEngine",
+    "ModelInfo",
     "OpenAICompatibleEngine",
     "PURE_MUTATOR_SYSTEM_PROMPT",
     "RoutingContext",
+    "VALID_EFFORTS",
     "build_sanitized_env",
     "create_engine",
     "create_single_engine",
+    "discover_agy_models",
+    "discover_claude_models",
+    "discover_codex_models",
+    "discover_models",
+    "discover_openai_models",
     "extract_cli_response_text",
+    "model_id_encodes_effort",
+    "parse_agy_models_output",
+    "recommended_timeout_for_effort",
+    "resolve_effort_for_backend",
 ]
 
 

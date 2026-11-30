@@ -383,6 +383,7 @@ class TraceRecord:
       eval_result: Evaluation result if the candidate was evaluated, else None.
       error: Error description if the step failed, else None.
       timestamp: ISO-8601 UTC timestamp for the record.
+      latency_seconds: Wall-clock LLM generation latency in seconds.
     """
 
     iteration: int
@@ -398,6 +399,7 @@ class TraceRecord:
     eval_result: EvalResult | None
     error: str | None
     timestamp: str
+    latency_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serializes this trace record into a JSON-safe dictionary.
@@ -421,6 +423,7 @@ class TraceRecord:
             ),
             "error": self.error,
             "timestamp": self.timestamp,
+            "latency_seconds": encode_float(self.latency_seconds),
         }
 
     @classmethod
@@ -455,4 +458,5 @@ class TraceRecord:
             ),
             error=None if error_raw is None else str(error_raw),
             timestamp=str(data.get("timestamp", "")),
+            latency_seconds=decode_float(data.get("latency_seconds", 0.0)),
         )

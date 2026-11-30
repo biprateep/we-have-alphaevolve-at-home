@@ -32,6 +32,9 @@ _VALID_ENSEMBLE_STRATEGIES = frozenset(
     {"weighted", "ucb1", "discounted_ucb", "tiered"}
 )
 _VALID_LLM_TIERS = frozenset({"fast", "medium", "frontier"})
+_VALID_EFFORTS = frozenset(
+    {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+)
 _VALID_SELECTION_STRATEGIES = frozenset({"softmax", "puct", "hybrid"})
 _VALID_PROMPT_STYLES = frozenset({"alphaevolve", "era_plan_rewrite", "hybrid"})
 
@@ -242,6 +245,34 @@ def _optional_str_list(raw: Any, field_name: str) -> list[str] | None:
     return None if raw is None else _parse_str_list(raw, field_name)
 
 
+def _normalize_effort(value: Any) -> str | None:
+    """Normalizes and validates an optional LLM reasoning effort level.
+
+    Treats ``None``, empty strings, and ``"default"`` as ``None`` (meaning the
+    backend should omit the effort flag and use the vendor's native default).
+
+    Args:
+      value: Raw effort setting from user input or config data.
+
+    Returns:
+      Normalized lowercase effort string or ``None``.
+
+    Raises:
+      ConfigError: If ``value`` is not a recognized effort level.
+    """
+    if value is None:
+        return None
+    normalized = str(value).strip().lower()
+    if not normalized or normalized == "default":
+        return None
+    if normalized not in _VALID_EFFORTS:
+        raise exceptions.ConfigError(
+            f"llm.effort must be 'default' or one of "
+            f"{sorted(_VALID_EFFORTS)}, got {value!r}."
+        )
+    return normalized
+
+
 def _optional_str(value: Any) -> str | None:
     """Converts a value to str unless it is None."""
     return None if value is None else str(value)
@@ -318,6 +349,10 @@ class LLMBackendConfig:
     tier: str = "medium"
     cost_weight: float = 1.0
 
+    def __post_init__(self) -> None:
+        """Normalizes effort settings on direct dataclass construction."""
+        self.effort = _normalize_effort(self.effort)
+
     def to_dict(self) -> dict[str, Any]:
         """Serializes this backend configuration to a JSON-safe dictionary.
 
@@ -377,7 +412,7 @@ class LLMBackendConfig:
             name=str(data.get("name", "")),
             executable=_optional_str(data.get("executable")),
             model=_optional_str(data.get("model")),
-            effort=_optional_str(data.get("effort")),
+            effort=_normalize_effort(data.get("effort")),
             timeout_seconds=timeout,
             use_json_schema=bool(data.get("use_json_schema", False)),
             extra_args=_parse_str_list(data.get("extra_args"), "extra_args"),

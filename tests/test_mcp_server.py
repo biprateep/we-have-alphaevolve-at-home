@@ -28,6 +28,7 @@ import pytest
 
 from local_alphaevolve import config
 from local_alphaevolve import mcp_server
+from local_alphaevolve.llm import discovery
 
 _SEED_CODE = textwrap.dedent(
     """\
@@ -369,13 +370,99 @@ def test_cli_call_mode_and_error_handling(
     assert mcp_server.main(["call", "ping", "{not-json"]) == 1
 
 
+def _synthetic_agy_models() -> list[discovery.ModelInfo]:
+    """Returns synthetic agy models including an effort-variant family."""
+    return [
+        discovery.ModelInfo(
+            backend="agy",
+            model_id="synth-agy-fast",
+            display_name="Synth Agy Fast",
+            supported_efforts=("low", "medium"),
+            default_effort="low",
+            source="synthetic",
+            recommended_tier="fast",
+        ),
+        discovery.ModelInfo(
+            backend="agy",
+            model_id="synth-agy-pro",
+            display_name="Synth Agy Pro",
+            supported_efforts=("low", "medium", "high"),
+            default_effort="medium",
+            source="synthetic",
+            recommended_tier="frontier",
+            effort_variants={
+                "low": "synth-agy-pro-low",
+                "medium": "synth-agy-pro-medium",
+                "high": "synth-agy-pro-high",
+            },
+            is_user_default=True,
+        ),
+    ]
+
+
+def _synthetic_catalog() -> dict[str, list[discovery.ModelInfo]]:
+    """Returns deterministic synthetic models for isolated MCP tests."""
+    return {
+        "agy": _synthetic_agy_models(),
+        "claude": [
+            discovery.ModelInfo(
+                backend="claude",
+                model_id="sonnet",
+                display_name="Synthetic Sonnet",
+                supported_efforts=("low", "medium", "high", "xhigh", "max"),
+                default_effort="high",
+                source="synthetic",
+                recommended_tier="medium",
+            ),
+        ],
+        "codex": [
+            discovery.ModelInfo(
+                backend="codex",
+                model_id="synth-codex-main",
+                display_name="Synth Codex Main",
+                supported_efforts=("minimal", "low", "medium", "high", "ultra"),
+                default_effort="medium",
+                source="synthetic",
+                recommended_tier="frontier",
+            ),
+        ],
+        "openai": [],
+    }
+
+
+def _patch_synthetic_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Isolates profile path and monkeypatches live model discovery."""
+    monkeypatch.setenv(
+        "ALGO_EVOLVE_PROFILES_PATH", str(tmp_path / "profiles.yaml")
+    )
+    catalog = _synthetic_catalog()
+
+    def _fake_discover(
+        backend: str | None = None,
+        api_base: str | None = None,
+        timeout_seconds: float = 15.0,
+    ) -> dict[str, list[discovery.ModelInfo]]:
+        del api_base, timeout_seconds  # Unused in synthetic test stub.
+        if backend is None:
+            return dict(catalog)
+        if backend not in catalog:
+            raise ValueError(f"Unsupported backend for discovery: {backend!r}")
+        return {backend: list(catalog[backend])}
+
+    monkeypatch.setattr(discovery, "discover_models", _fake_discover)
+
+
 def test_get_launch_questionnaire_dynamic_rounds(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
 ) -> None:
-    """Verifies 2-round questionnaire adapts to CLIs and seed runtime."""
+    """Verifies 3-round questionnaire adapts to CLIs, models, and runtime."""
     task_dir = tmp_path / "quest_task"
     _scaffold_demo_task(task_dir)
+    _patch_synthetic_discovery(monkeypatch, tmp_path)
 
     fake_paths = {
         "agy": "/usr/local/bin/agy",
@@ -388,33 +475,37 @@ def test_get_launch_questionnaire_dynamic_rounds(
         str(task_dir), seed_runtime_seconds=8.0
     )
     assert full["ok"] is True
-    assert len(full["rounds"]) == 2
+    assert len(full["rounds"]) == 3
+    assert [r["id"] for r in full["rounds"]] == [
+        "backend_routing",
+        "model_effort",
+        "budget_search",
+    ]
     assert "antigravity" in full["harness_rendering_hints"]
     r1_q1 = full["rounds"][0]["questions"][0]["options"]
     assert r1_q1[0]["id"] == "cross_cli_ensemble"
     assert r1_q1[0]["recommended"] is True
-    assert r1_q1[0]["label"].startswith("(Recommended) ")
 
-    r2_budget = full["rounds"][1]["questions"][0]["options"][0]
-    assert r2_budget["config_patch"]["evolution"]["max_iterations"] == 15
-    r2_search = full["rounds"][1]["questions"][1]["options"]
-    assert r2_search[0]["id"] == "hybrid_islands_puct"
-    assert r2_search[0]["recommended"] is True
-    assert r2_search[1]["id"] == "era_tree_search"
+    r3_budget = full["rounds"][2]["questions"][0]["options"][0]
+    assert r3_budget["config_patch"]["evolution"]["max_iterations"] == 15
+    r3_search = full["rounds"][2]["questions"][1]["options"]
+    assert r3_search[0]["id"] == "hybrid_islands_puct"
+    assert r3_search[1]["id"] == "era_tree_search"
 
 
 def test_get_launch_questionnaire_round_filter_and_fallback(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,
 ) -> None:
-    """Verifies round_number filtering and local_openai fallback."""
+    """Verifies round_number filtering (1..3) and local_openai fallback."""
     task_dir = tmp_path / "quest_filter_task"
     _scaffold_demo_task(task_dir)
+    _patch_synthetic_discovery(monkeypatch, tmp_path)
 
-    only_r2 = mcp_server.get_launch_questionnaire(str(task_dir), round_number=2)
-    assert only_r2["ok"] is True
-    assert len(only_r2["rounds"]) == 1
-    assert only_r2["rounds"][0]["id"] == "budget_search"
+    only_r3 = mcp_server.get_launch_questionnaire(str(task_dir), round_number=3)
+    assert only_r3["ok"] is True
+    assert len(only_r3["rounds"]) == 1
+    assert only_r3["rounds"][0]["id"] == "budget_search"
 
     monkeypatch.setattr(shutil, "which", lambda _name: None)
     no_cli = mcp_server.get_launch_questionnaire(str(task_dir), round_number=1)
@@ -422,7 +513,7 @@ def test_get_launch_questionnaire_round_filter_and_fallback(
         "local_openai"
     )
     assert (
-        mcp_server.get_launch_questionnaire(str(task_dir), round_number=3)["ok"]
+        mcp_server.get_launch_questionnaire(str(task_dir), round_number=4)["ok"]
         is False
     )
 
@@ -434,10 +525,13 @@ def test_configure_task_selections_ensemble_and_atomic_write(
     """Applies ID/label selections, creates ensemble, and writes config.yaml."""
     task_dir = tmp_path / "cfg_task"
     _scaffold_demo_task(task_dir)
+    _patch_synthetic_discovery(monkeypatch, tmp_path)
     monkeypatch.setattr(
         shutil, "which", {"agy": "/bin/agy", "claude": "/bin/claude"}.get
     )
-    questionnaire = mcp_server.get_launch_questionnaire(str(task_dir))
+    questionnaire = mcp_server.get_launch_questionnaire(
+        str(task_dir), round_number=1
+    )
     ensemble_label = questionnaire["rounds"][0]["questions"][0]["options"][0][
         "label"
     ]
@@ -580,9 +674,230 @@ def test_era_options_in_run_evolution(tmp_path: pathlib.Path) -> None:
     assert saved_cfg["research_ideas"] == ["Test hybrid override at run time"]
 
 
+def test_list_models_tool_with_synthetic_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies list_models wraps discover_models cleanly."""
+    _patch_synthetic_discovery(monkeypatch, tmp_path)
+
+    all_models = mcp_server.list_models()
+    assert all_models["ok"] is True
+    assert set(all_models["models"]) == {"agy", "claude", "codex", "openai"}
+    assert all_models["models"]["codex"][0]["model_id"] == "synth-codex-main"
+
+    only_agy = mcp_server.list_models(backend="agy")
+    assert only_agy["ok"] is True
+    assert list(only_agy["models"]) == ["agy"]
+    assert only_agy["models"]["agy"][1]["effort_variants"]["high"] == (
+        "synth-agy-pro-high"
+    )
+
+    bad = mcp_server.list_models(backend="unknown_backend")
+    assert bad["ok"] is False
+
+
+def test_manage_profiles_crud_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Tests list, save, show, delete, and validation in manage_profiles."""
+    _patch_synthetic_discovery(monkeypatch, tmp_path)
+
+    empty = mcp_server.manage_profiles("list")
+    assert empty["ok"] is True and empty["count"] == 0
+
+    saved = mcp_server.manage_profiles(
+        "save",
+        name="fast-codex",
+        profile_data={
+            "backend": "codex",
+            "model": "synth-codex-main",
+            "effort": "low",
+        },
+    )
+    assert saved["ok"] is True and saved["name"] == "fast-codex"
+
+    shown = mcp_server.manage_profiles("show", name="fast-codex")
+    assert shown["ok"] is True
+    assert shown["profile"]["model"] == "synth-codex-main"
+
+    deleted = mcp_server.manage_profiles("delete", name="fast-codex")
+    assert deleted["ok"] is True and deleted["deleted"] is True
+    assert mcp_server.manage_profiles("show", name="fast-codex")["ok"] is False
+    assert mcp_server.manage_profiles("invalid")["ok"] is False
+
+
+def test_round2_single_backend_models_and_filtered_efforts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies Round 2 single-backend live model and effort picker."""
+    task_dir = tmp_path / "r2_single_task"
+    _scaffold_demo_task(task_dir)
+    _patch_synthetic_discovery(monkeypatch, tmp_path)
+
+    resp = mcp_server.get_launch_questionnaire(
+        str(task_dir),
+        round_number=2,
+        selected_backends=["codex"],
+    )
+    assert resp["ok"] is True
+    r2 = resp["rounds"][0]
+    assert r2["id"] == "model_effort" and r2["mode"] == "single_backend"
+    model_opts = r2["questions"][0]["options"]
+    assert model_opts[0]["id"] == "vendor_default"
+    assert model_opts[0]["recommended"] is True
+    assert model_opts[1]["id"] == "model:synth-codex-main"
+    assert "source=synthetic" in model_opts[1]["description"]
+    effort_ids = [opt["id"] for opt in r2["questions"][1]["options"]]
+    assert effort_ids[0] == "effort_default"
+    assert "effort_ultra" in effort_ids
+    assert "effort_xhigh" not in effort_ids
+
+
+def test_round2_multi_backend_ensemble_and_saved_profiles_in_round1(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies Round 1 saved profiles and Round 2 live ensemble mapping."""
+    task_dir = tmp_path / "r2_multi_task"
+    _scaffold_demo_task(task_dir)
+    _patch_synthetic_discovery(monkeypatch, tmp_path)
+    mcp_server.manage_profiles(
+        "save",
+        name="saved-team",
+        profile_data={"backend": "claude", "model": "sonnet"},
+    )
+
+    r1 = mcp_server.get_launch_questionnaire(str(task_dir), round_number=1)
+    assert r1["rounds"][0]["questions"][0]["id"] == "saved_profile"
+    prof_ids = [opt["id"] for opt in r1["rounds"][0]["questions"][0]["options"]]
+    assert "profile:saved-team" in prof_ids
+
+    r2 = mcp_server.get_launch_questionnaire(
+        str(task_dir),
+        round_number=2,
+        selected_backends=["agy", "claude", "codex"],
+    )
+    ens_q = r2["rounds"][0]["questions"][0]
+    assert ens_q["id"] == "ensemble_model_mapping"
+    live_opt = ens_q["options"][0]
+    assert live_opt["id"] == "live_discovered_ensemble"
+    assert live_opt["recommended"] is True
+    arms = live_opt["config_patch"]["llm_ensemble"]
+    assert [arm["tier"] for arm in arms] == ["fast", "medium", "frontier"]
+
+
+def test_configure_task_effort_timeouts_and_agy_variant_resolution(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Auto-scales timeouts by effort and resolves agy effort-variant IDs."""
+    task_dir = tmp_path / "timeout_task"
+    _scaffold_demo_task(task_dir)
+    _patch_synthetic_discovery(monkeypatch, tmp_path)
+
+    agy_cfg = mcp_server.configure_task(
+        str(task_dir),
+        selected_backends=["agy"],
+        selections={
+            "model_selection": "model:synth-agy-pro",
+            "effort_level": "effort_high",
+        },
+    )
+    assert agy_cfg["ok"] is True
+    summary = agy_cfg["effective_summary"]
+    assert summary["model"] == "synth-agy-pro-high"
+    assert summary["effort"] is None
+    assert summary["timeout_seconds"] == 240
+
+    custom = mcp_server.configure_task(
+        str(task_dir),
+        selected_backends=["claude"],
+        selections={
+            "model_selection": "model:sonnet",
+            "effort_level": "effort_xhigh",
+        },
+        overrides={"llm.timeout_seconds": 99},
+    )
+    assert custom["ok"] is True
+    assert custom["effective_summary"]["effort"] == "xhigh"
+    assert custom["effective_summary"]["timeout_seconds"] == 99
+
+
+def test_configure_task_save_and_apply_profile(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: pathlib.Path,
+) -> None:
+    """Persists a profile via save_as_profile and reapplies it cleanly."""
+    task_a = tmp_path / "prof_task_a"
+    task_b = tmp_path / "prof_task_b"
+    _scaffold_demo_task(task_a)
+    _scaffold_demo_task(task_b)
+    _patch_synthetic_discovery(monkeypatch, tmp_path)
+
+    saved = mcp_server.configure_task(
+        str(task_a),
+        selected_backends=["codex"],
+        selections={
+            "model_selection": "model:synth-codex-main",
+            "effort_level": "effort_ultra",
+        },
+        save_as_profile="codex-ultra",
+    )
+    assert saved["ok"] is True
+    assert saved["saved_profile"] == "codex-ultra"
+    assert saved["effective_summary"]["timeout_seconds"] == 300
+
+    applied = mcp_server.configure_task(
+        str(task_b),
+        profile="codex-ultra",
+    )
+    assert applied["ok"] is True
+    assert applied["profile_applied"] == "codex-ultra"
+    assert applied["effective_summary"]["backend"] == "codex"
+    assert applied["effective_summary"]["model"] == "synth-codex-main"
+    assert applied["effective_summary"]["effort"] == "ultra"
+    assert applied["effective_summary"]["timeout_seconds"] == 300
+
+
+def test_inspect_run_includes_engine_performance(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies inspect_run reports per-arm latency and reward telemetry."""
+    task_dir = tmp_path / "perf_task"
+    run_dir = tmp_path / "perf_run"
+    _scaffold_demo_task(task_dir, max_iterations=1)
+    run_out = mcp_server.run_evolution(
+        task_dir=str(task_dir),
+        output_dir=str(run_dir),
+        iterations=1,
+        backend="mock",
+        seed=7,
+        mock_responses=[_make_diff_response("1.0", "7.0", "Jump to 7.0")],
+    )
+    assert run_out["ok"] is True
+
+    inspected = mcp_server.inspect_run(str(run_dir))
+    assert inspected["ok"] is True
+    perf = inspected["engine_performance"]
+    assert perf and isinstance(perf, dict)
+    arm_stats = next(iter(perf.values()))
+    assert arm_stats["calls"] >= 1
+    assert arm_stats["accepted"] >= 1
+    assert "avg_latency_seconds" in arm_stats
+    assert "mean_reward" in arm_stats
+    assert "reward_per_minute" in arm_stats
+    assert arm_stats["best_score"] == pytest.approx(7.0)
+
+
 def test_register_tools_binds_all_handlers() -> None:
-    """Verifies register_tools registers every handler in TOOLS."""
+    """Verifies register_tools registers all 12 handlers in TOOLS."""
     fake_app = _FakeServerApp()
     returned = mcp_server.register_tools(fake_app)
     assert returned is fake_app
+    assert len(mcp_server.TOOLS) == 12
+    assert "list_models" in mcp_server.TOOLS
+    assert "manage_profiles" in mcp_server.TOOLS
     assert set(fake_app.registered) == set(mcp_server.TOOLS)

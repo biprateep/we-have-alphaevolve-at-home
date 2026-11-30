@@ -42,10 +42,15 @@ paid per-token cloud API keys:
     [`skills/algo-evolve/SKILL.md`](skills/algo-evolve/SKILL.md) so the outer
     coding agent audits winning solutions for evaluator shortcuts and hardens
     the evaluator across rounds.
-- **CLI-first LLM mutators:** Drives local subscription coding-agent CLIs
-  (`agy`, `claude`, `codex`) as stateless pure-API mutators in read-only empty
-  directories alongside local OpenAI-compatible HTTP servers (`vLLM`, `Ollama`,
-  DGX Spark) and weighted / UCB1 / discounted UCB / tiered ensembles.
+- **CLI-first LLM mutators & live model discovery (`v0.3.0`):** Drives local
+  subscription coding-agent CLIs (`agy`, `claude`, `codex`) as stateless
+  pure-API mutators in read-only empty directories alongside local
+  OpenAI-compatible HTTP servers (`vLLM`, `Ollama`, DGX Spark) and weighted /
+  UCB1 / discounted UCB / tiered ensembles. Discovers live models and supported
+  reasoning efforts (`algo-evolve models`, MCP `list_models`), supports
+  reusable user profiles (`~/.config/algo-evolve/profiles.yaml`, `--profile`),
+  scales call timeouts automatically by effort (`120s`–`300s`), and reports
+  per-arm latency and `reward_per_minute` telemetry in `algo-evolve inspect`.
 - **GPU-ready subprocess evaluation:** Isolated subprocesses with custom
   `python_bin` interpreters, strict process-group wall-clock timeouts, crash/OOM
   isolation, and per-worker `CUDA_VISIBLE_DEVICES`.
@@ -104,7 +109,7 @@ Useful installer flags: `--harness agy|claude|codex|all`, `--with-mcp` /
 via `uv tool`:
 
 ```bash
-uv tool install "git+https://github.com/biprateep/we-have-alphaevolve-at-home.git@v0.2.0[mcp]"
+uv tool install "git+https://github.com/biprateep/we-have-alphaevolve-at-home.git@v0.3.0[mcp]"
 ```
 
 For local development inside a clone:
@@ -201,6 +206,41 @@ uv run algo-evolve run \
   --iterations 10
 ```
 
+### 6. Live Model Discovery & Reusable Profiles
+
+Inspect live available models, supported reasoning effort levels, and vendor
+defaults across your installed CLIs or local OpenAI-compatible endpoint:
+
+```bash
+# Discover models across all backends (or filter with --backend agy|claude|codex|openai)
+uv run algo-evolve models
+uv run algo-evolve models --backend codex --json
+uv run algo-evolve models --backend openai --api-base http://localhost:8000/v1
+```
+
+Reuse saved single-backend or multi-backend ensemble setups stored in
+`~/.config/algo-evolve/profiles.yaml` (override location with
+`ALGO_EVOLVE_PROFILES_PATH`):
+
+```bash
+# List, show, or delete saved profiles
+uv run algo-evolve profiles
+uv run algo-evolve profiles show my_tiered_ensemble
+uv run algo-evolve profiles delete old_profile
+
+# Apply a profile before explicit CLI overrides (--effort accepts default|none|minimal|low|medium|high|xhigh|max|ultra)
+uv run algo-evolve run \
+  --task examples/circle_packing \
+  --profile my_tiered_ensemble \
+  --effort high \
+  --iterations 15
+```
+
+`algo-evolve inspect <run_dir>` also prints a per-arm **Engine performance**
+table summarizing `calls`, `accepted`, `errors`, `avg_latency_seconds`,
+`mean_reward`, `reward_per_minute`, and `best_score` from recorded trace
+latency.
+
 ## LLM Backend Configuration
 
 Configure `llm` (single backend) or `llm_ensemble` (multi-backend pool) in your
@@ -211,10 +251,10 @@ task's `config.yaml`.
 ```yaml
 llm:
   backend: agy
-  model: gemini-2.5-pro     # optional
-  effort: medium            # minimal | low | medium | high | xhigh | max
+  model: gemini-2.5-pro     # optional; effort-variant IDs omit conflicting --effort automatically
+  effort: medium            # default | low | medium | high | xhigh | max
   isolate_harness: true     # default: pure-API isolation (sandbox + env strip)
-  timeout_seconds: 120
+  timeout_seconds: 180      # auto-scaled 120s-300s by effort in configure_task
   use_json_schema: false    # set true to pass --json-schema
   max_retries: 3
 ```
@@ -224,8 +264,9 @@ llm:
 ```yaml
 llm:
   backend: claude
-  model: claude-sonnet-4-5  # optional
-  timeout_seconds: 120
+  model: sonnet             # official aliases: default | opus | sonnet | haiku | opusplan
+  effort: xhigh             # default | low | medium | high | xhigh | max
+  timeout_seconds: 300
   use_json_schema: false
   # Optional custom command_template supporting {prompt}, {model}, {json_schema}:
   # command_template: ["claude", "-p", "{prompt}", "--output-format", "json"]
@@ -236,8 +277,9 @@ llm:
 ```yaml
 llm:
   backend: codex
-  model: o4-mini            # optional
-  timeout_seconds: 120
+  model: gpt-5.3-codex      # discovered live from ~/.codex/models_cache.json
+  effort: high              # default | none | minimal | low | medium | high | xhigh | max | ultra
+  timeout_seconds: 240
 ```
 
 ### Local OpenAI-Compatible Endpoint (vLLM / Ollama / DGX Spark)
@@ -340,8 +382,11 @@ llm_ensemble:
 
 ### Recommended Effort & Ensemble Tiers
 
-Match reasoning effort (`--effort minimal|low|medium|high|xhigh|max`) and
-ensemble weights to your iteration budget:
+Match reasoning effort (`--effort default|none|minimal|low|medium|high|xhigh|max|ultra`;
+`default` uses the model's vendor default) and ensemble weights to your
+iteration budget. `configure_task` automatically scales LLM call timeouts by
+effort (`120s` for `none`/`minimal`/`low`, `180s` for `medium`/`default`,
+`240s` for `high`, `300s` for `xhigh`/`max`/`ultra`) unless overridden:
 
 | Budget | Recommended Mix | Strategy |
 |---|---|---|
@@ -473,30 +518,36 @@ package with `[mcp]`, symlink `skills/algo-evolve`, and register the
 
 ### MCP Tools & CLI JSON Fallback
 
-The `algo-evolve` MCP server exposes 10 tools: `ping`, `list_backends`,
-`scaffold_task`, `validate_task`, `get_launch_questionnaire`, `configure_task`,
-`run_evolution`, `resume_evolution`, `inspect_run`, and `get_best_program`. All
-10 tools also work in zero-dependency CLI JSON mode without installing `[mcp]`:
+The `algo-evolve` MCP server exposes 12 tools: `ping`, `list_backends`,
+`list_models`, `manage_profiles`, `scaffold_task`, `validate_task`,
+`get_launch_questionnaire`, `configure_task`, `run_evolution`,
+`resume_evolution`, `inspect_run`, and `get_best_program`. All 12 tools also
+work in zero-dependency CLI JSON mode without installing `[mcp]`:
 
 ```bash
 algo-evolve-mcp list
 algo-evolve-mcp call ping '{}'
-algo-evolve-mcp call get_launch_questionnaire '{"task_dir": "examples/bin_packing"}'
+algo-evolve-mcp call list_models '{}'
+algo-evolve-mcp call get_launch_questionnaire '{"task_dir": "examples/bin_packing", "round_number": 1}'
 ```
 
-### Two-Round Interactive Pre-Launch Handover
+### Dynamic 3-Round Interactive Pre-Launch Handover
 
 When driven through [`skills/algo-evolve/SKILL.md`](skills/algo-evolve/SKILL.md)
-(or via MCP), coding agents run an agent-agnostic two-round pre-launch handover
+(or via MCP), coding agents run an agent-agnostic 3-round pre-launch handover
 right after `validate_task` passes:
 
-1. Call `get_launch_questionnaire(task_dir, seed_runtime_seconds=...)` to build
-   two tailored 3-question rounds based on detected installed CLIs (`agy`,
-   `claude`, `codex`) and seed runtime:
-   - **Round 1 (`backend_routing`):** Backend / cross-CLI ensemble, routing &
-     effort tier (`tiered`, `discounted_ucb`, or single-backend), and isolation
-     / schema mode.
-   - **Round 2 (`budget_search`):** Stopping budget (iteration / wall-time /
+1. Call `get_launch_questionnaire(task_dir, seed_runtime_seconds=..., round_number=...)`
+   backed by live `list_models` discovery and saved profiles in
+   `~/.config/algo-evolve/profiles.yaml`:
+   - **Round 1 (`backend_profile`):** Backend / cross-CLI ensemble (or apply a
+     saved profile), routing strategy (`tiered`, `discounted_ucb`, or
+     single-backend), and isolation / schema mode.
+   - **Round 2 (`model_effort`):** Live discovered model & reasoning-effort
+     picker populated from `list_models` (showing vendor defaults, effort-scaled
+     timeouts `120s`–`300s`, and concrete `fast`/`medium`/`frontier` ensemble
+     role mappings), plus optional profile saving.
+   - **Round 3 (`budget_search`):** Stopping budget (iteration / wall-time /
      open-ended), search & concurrency preset (`Hybrid Islands + ERA PUCT`,
      `ERA Tree Search (PUCT + Recombination)`, Island, Parallel, MAP-Elites, or
      Greedy), and early-stop guardrails (`max_stagnant_iterations` /
@@ -504,9 +555,11 @@ right after `validate_task` passes:
 2. Render each round using the active harness's native multiple-choice prompt
    (`ask_question` in Antigravity, `AskUserQuestion` in Claude Code,
    `request_user_input` in Codex, or a numbered markdown fallback).
-3. Apply choices (plus custom overrides, `research_ideas`, `selection_strategy`,
-   and `prompt_style`) atomically to `config.yaml` via `configure_task(...)`
-   before launching `run_evolution`.
+3. Apply choices (plus `profile`, `save_as_profile`, `research_ideas`,
+   `selection_strategy`, and `prompt_style`) atomically to `config.yaml` via
+   `configure_task(...)` before launching `run_evolution`.
+4. Inspect progress and per-arm latency / `reward_per_minute` telemetry via
+   `inspect_run` (`engine_performance`) and `get_best_program`.
 
 ### Manual MCP & Skill Registration
 

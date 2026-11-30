@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import concurrent.futures
 import dataclasses
 import logging
@@ -101,6 +101,135 @@ def _resolve_seed_path(task_config: config.TaskConfig) -> pathlib.Path:
             f"Seed program file not found: {seed_path}"
         )
     return seed_path
+
+
+def _payload_latency(payload: models.MutationPayload | None) -> float:
+    """Returns wall-clock latency from a payload, or ``0.0`` when absent."""
+    return payload.latency_seconds if payload is not None else 0.0
+
+
+def _new_engine_bucket() -> dict[str, Any]:
+    """Creates a fresh accumulator for one engine's trace performance."""
+    return {
+        "calls": 0,
+        "evaluated": 0,
+        "accepted": 0,
+        "errors": 0,
+        "total_latency_seconds": 0.0,
+        "total_reward": 0.0,
+        "best_score": None,
+    }
+
+
+def _update_engine_bucket(
+    bucket: dict[str, Any],
+    record: models.TraceRecord,
+    reward: float,
+) -> None:
+    """Accumulates one non-seed trace record into its engine bucket."""
+    bucket["calls"] += 1
+    latency = float(record.latency_seconds)
+    if math.isfinite(latency) and latency > 0.0:
+        bucket["total_latency_seconds"] += latency
+    bucket["total_reward"] += reward
+    if record.eval_result is not None:
+        bucket["evaluated"] += 1
+        if record.eval_result.passed and math.isfinite(
+            record.eval_result.score
+        ):
+            prev = bucket["best_score"]
+            if prev is None or record.eval_result.score > prev:
+                bucket["best_score"] = float(record.eval_result.score)
+    if record.status == "accepted":
+        bucket["accepted"] += 1
+    elif record.status in (
+        "llm_error",
+        "patch_error",
+        "syntax_error",
+        "eval_failed",
+    ):
+        bucket["errors"] += 1
+
+
+def _finalize_engine_bucket(
+    bucket: Mapping[str, Any],
+) -> dict[str, float | int | None]:
+    """Computes summary averages and reward/minute for one engine bucket."""
+    calls = int(bucket["calls"])
+    total_latency = float(bucket["total_latency_seconds"])
+    total_reward = float(bucket["total_reward"])
+    avg_latency = total_latency / calls if calls > 0 else 0.0
+    mean_reward = total_reward / calls if calls > 0 else 0.0
+    reward_per_min = (
+        (total_reward * 60.0) / total_latency if total_latency > 0.0 else None
+    )
+    return {
+        "calls": calls,
+        "evaluated": int(bucket["evaluated"]),
+        "accepted": int(bucket["accepted"]),
+        "errors": int(bucket["errors"]),
+        "avg_latency_seconds": avg_latency,
+        "total_latency_seconds": total_latency,
+        "best_score": bucket["best_score"],
+        "mean_reward": mean_reward,
+        "reward_per_minute": reward_per_min,
+    }
+
+
+def summarize_engine_performance(
+    traces: Sequence[models.TraceRecord],
+) -> dict[str, dict[str, float | int | None]]:
+    """Computes per-engine latency, acceptance, and reward/minute metrics.
+
+    Replays ``traces`` in iteration order to derive bandit rewards relative to
+    the parent and running best score, aggregating per-arm latency and
+    ``reward_per_minute`` while excluding the initial ``"seed"`` entry.
+
+    Args:
+        traces: Sequence of ``TraceRecord`` objects from a run.
+
+    Returns:
+        Mapping from ``engine_name`` to performance metrics containing
+        ``calls``, ``evaluated``, ``accepted``, ``errors``,
+        ``avg_latency_seconds``, ``total_latency_seconds``, ``best_score``,
+        ``mean_reward``, and ``reward_per_minute``.
+    """
+    buckets: dict[str, dict[str, Any]] = {}
+    scores_by_id: dict[str, float] = {}
+    running_best = float("-inf")
+    ordered = sorted(traces, key=lambda item: item.iteration)
+    for record in ordered:
+        eval_res = record.eval_result
+        passed_score = (
+            eval_res.score
+            if eval_res is not None
+            and eval_res.passed
+            and math.isfinite(eval_res.score)
+            else None
+        )
+        if record.status != "seed" and record.engine_name:
+            parent_score = (
+                scores_by_id.get(record.parent_id, float("-inf"))
+                if record.parent_id is not None
+                else float("-inf")
+            )
+            reward = (
+                _compute_reward(eval_res, parent_score, running_best)
+                if eval_res is not None
+                else 0.0
+            )
+            bucket = buckets.setdefault(
+                record.engine_name, _new_engine_bucket()
+            )
+            _update_engine_bucket(bucket, record, reward)
+        if passed_score is not None:
+            if record.candidate_id is not None:
+                scores_by_id[record.candidate_id] = passed_score
+            if not math.isfinite(running_best) or passed_score > running_best:
+                running_best = passed_score
+    return {
+        name: _finalize_engine_bucket(buckets[name]) for name in sorted(buckets)
+    }
 
 
 def _parse_parent_outcomes(
@@ -754,6 +883,7 @@ class EvolutionController:
             eval_result=None,
             error=outcome.error,
             timestamp=timestamp,
+            latency_seconds=_payload_latency(outcome.payload),
         )
         self._record_failure(trace)
         self._record_parent_outcome(parent_id, trace)
@@ -849,6 +979,7 @@ class EvolutionController:
             eval_result=eval_result,
             error=eval_result.error,
             timestamp=timestamp,
+            latency_seconds=_payload_latency(outcome.payload),
         )
         self._record_parent_outcome(work_item.parent.program_id, trace)
         if not eval_result.passed:
@@ -1159,4 +1290,7 @@ class EvolutionController:
             ),
             "best_program_path": str(best_path) if best_path.exists() else None,
             "stats": dict(self._stats),
+            "engine_performance": summarize_engine_performance(
+                self.storage.read_traces()
+            ),
         }
